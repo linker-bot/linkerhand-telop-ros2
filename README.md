@@ -12,7 +12,7 @@ This repository contains the standalone ROS2 source workspace for LinkerHand tel
 - Robot model assets
 - Offline unit tests and integration test examples
 
-Current SDK version: `2.12.10`. See [VERSION.md](VERSION.md) for release notes.
+Current SDK version: `2.12.11`. See [VERSION.md](VERSION.md) for release notes.
 
 <p style="color: #b7791f;"><em>Warning: This release uses a source-workspace delivery path. After <code>colcon build --symlink-install</code>, configuration and robot model assets are still read from the package source tree, so keep the workspace layout shown below. Wheel-style installation or copying only the <code>install/</code> directory is not supported for this release.</em></p>
 
@@ -219,3 +219,11 @@ Integration tests may require hardware, serial devices, network devices, or a fu
 ## License
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+
+## L30 configuration (2.12.11)
+
+L30 target poses use 21 values: the existing 20 finger slots followed by independent `wrist_pitch` in radians (default 0). The first four slots are `thumb_cmc_yaw`, `thumb_cmc_roll`, `thumb_mcp`, `thumb_dip`. `robot_idx` indexes this target array, not the URDF joint list. The wrist maps to URDF index 0 and motor topic index 16. Existing finger and wrist output smoothing remains active. Hardware movement and remaining finger-limit discrepancies require separate commissioning.
+
+```bash
+ros2 topic pub --once /hand_teleop_param std_msgs/msg/String "{data: '{\"wrist_pitch\":{\"left\":0.35125}}'}"
+```

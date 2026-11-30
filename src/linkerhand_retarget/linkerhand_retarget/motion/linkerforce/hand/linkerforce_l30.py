@@ -5,6 +5,7 @@ algorithm is shared with O30, but all L30 mapping, pose, and constraint data
 is defined here so that L30 does not inherit O30 tuning by accident.
 """
 import copy
+import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -20,12 +21,12 @@ from ..config.lffg1.l30_config import (
     L30_MOTOR_URDF_INDICES,
     L30_MUJOCO_JOINT_ARC_INDICES,
     L30_MUJOCO_JOINT_ARC_SIGNS,
-    L30_ROBOT_FIST_LEFT,
-    L30_ROBOT_FIST_RIGHT,
-    L30_ROBOT_OPOSE_LEFT,
-    L30_ROBOT_OPOSE_RIGHT,
-    L30_ROBOT_ORIGINAL_LEFT,
-    L30_ROBOT_ORIGINAL_RIGHT,
+    ROBOT_FIST_LEFT,
+    ROBOT_FIST_RIGHT,
+    ROBOT_OPOSE_LEFT,
+    ROBOT_OPOSE_RIGHT,
+    ROBOT_ORIGINAL_LEFT,
+    ROBOT_ORIGINAL_RIGHT,
     L30_TOPIC_JOINT_NAMES,
     MAPPING_ORDER,
     MOTOR_CONSTRAINTS,
@@ -131,6 +132,7 @@ class _L30HandMixin:
             CALIBRATION_FILTER_CONFIG
         )
         self.g_jointpositions = list(L30_MOTOR_DEFAULTS)
+        self.g_jointpositions_arc = [0.0] * 21
         self.topic_joint_names = L30_TOPIC_JOINT_NAMES
         self.g_jointvelocity = [255] * output_length
         self.last_jointpositions = list(self.g_jointpositions)
@@ -143,13 +145,13 @@ class _L30HandMixin:
         self.mujoco_joint_arc_mirrors = (None,) * len(L30_MUJOCO_JOINT_ARC_INDICES)
 
         if self.hand_side == "left":
-            self.robot_original = copy.deepcopy(L30_ROBOT_ORIGINAL_LEFT)
-            self.robot_opose = copy.deepcopy(L30_ROBOT_OPOSE_LEFT)
-            self.robot_fist = copy.deepcopy(L30_ROBOT_FIST_LEFT)
+            self.robot_original = copy.deepcopy(ROBOT_ORIGINAL_LEFT)
+            self.robot_opose = copy.deepcopy(ROBOT_OPOSE_LEFT)
+            self.robot_fist = copy.deepcopy(ROBOT_FIST_LEFT)
         else:
-            self.robot_original = copy.deepcopy(L30_ROBOT_ORIGINAL_RIGHT)
-            self.robot_opose = copy.deepcopy(L30_ROBOT_OPOSE_RIGHT)
-            self.robot_fist = copy.deepcopy(L30_ROBOT_FIST_RIGHT)
+            self.robot_original = copy.deepcopy(ROBOT_ORIGINAL_RIGHT)
+            self.robot_opose = copy.deepcopy(ROBOT_OPOSE_RIGHT)
+            self.robot_fist = copy.deepcopy(ROBOT_FIST_RIGHT)
 
         self.multi_state_mapper = _L30StableMapper(
             resolve_linkerforce_finger_configs(FINGER_CONFIGS, None, self.glove_version),
@@ -175,6 +177,10 @@ class _L30HandMixin:
             product_type,
             firmware_version,
         )
+        for pose in ("original", "opose", "fist"):
+            setattr(self, f"robot_{pose}", copy.deepcopy(getattr(
+                self.product_config_module, f"ROBOT_{pose.upper()}_{self.hand_side.upper()}"
+            )))
 
     def initialize_mapper(self) -> bool:
         self.multi_state_mapper.add_state(
@@ -204,11 +210,26 @@ class _L30HandMixin:
 
     def _set_g_jointpositions_from_qpos(self, qpos):
         self.g_jointpositions = _map_l30_qpos_to_motor(qpos, self.hand_side)
+        self.set_wrist_pitch(self.g_jointpositions_arc[20])
         return self.g_jointpositions
 
     def _set_g_jointpositions_from_arc(self):
+        self.set_wrist_pitch(self.g_jointpositions_arc[20] if len(self.g_jointpositions_arc) > 20 else 0.0)
         self.g_jointpositions = _map_l30_arc_to_motor(self.g_jointpositions_arc, self.hand_side)
         return self.g_jointpositions
+
+    def set_wrist_pitch(self, angle):
+        """Set an independent wrist target in radians, preserving finger targets."""
+        angle = float(angle)
+        if not math.isfinite(angle):
+            raise ValueError("L30 wrist_pitch must be finite radians")
+        limits = L30_URDF_JOINT_LIMITS_LEFT if self.hand_side == "left" else L30_URDF_JOINT_LIMITS_RIGHT
+        angle = _clamp(angle, *limits[0])
+        if len(self.g_jointpositions_arc) == 20:
+            self.g_jointpositions_arc.append(0.0)
+        self.g_jointpositions_arc[20] = angle
+        self.g_jointpositions[16] = _map_l30_arc_to_motor(self.g_jointpositions_arc, self.hand_side)[16]
+        return angle
 
 
 class RightHand(_L30HandMixin, _O30RightHand):

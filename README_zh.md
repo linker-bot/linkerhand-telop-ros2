@@ -12,7 +12,7 @@
 - 机器人模型资源
 - 离线单元测试和集成测试示例
 
-当前 SDK 版本：`2.12.10`。版本说明见 [VERSION.md](VERSION.md)。
+当前 SDK 版本：`2.12.11`。版本说明见 [VERSION.md](VERSION.md)。
 
 <p style="color: #b7791f;"><em>警告：当前交付方式基于源码工作区。执行 <code>colcon build --symlink-install</code> 后，配置和机器人模型资源仍从包源码树读取，因此请保持下方工作区结构。标准 wheel 安装或仅复制 <code>install/</code> 目录不是本版本支持的部署方式。</em></p>
 
@@ -218,3 +218,11 @@ python3 -m pytest src/linkerhand_retarget/tests/unit -q
 ## 许可证
 
 本项目使用 MIT License，详见 [LICENSE](LICENSE)。
+
+## L30 配置（2.12.11）
+
+L30 目标姿态采用 21 个值：原有 20 个手指槽位，末尾追加独立腕部 `wrist_pitch`（弧度，默认 0）。前四项依次为 `thumb_cmc_yaw`、`thumb_cmc_roll`、`thumb_mcp`、`thumb_dip`。`robot_idx` 对应目标数组索引，不是 URDF 序号；腕部对应 URDF 索引 0 和电机话题索引 16。现有输出平滑仍生效。实物运动及剩余的四指限位差异需单独联调确认。
+
+```bash
+ros2 topic pub --once /hand_teleop_param std_msgs/msg/String "{data: '{\"wrist_pitch\":{\"left\":0.35125}}'}"
+```

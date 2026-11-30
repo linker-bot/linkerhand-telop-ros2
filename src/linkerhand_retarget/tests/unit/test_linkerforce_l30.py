@@ -130,7 +130,7 @@ def test_linkerforce_retarget_routes_l30_to_independent_hand_classes(monkeypatch
     assert isinstance(retarget.lefthand, LeftHand)
 
 
-def test_l30_mapping_uses_declared_topic_order_and_skips_wrist_for_display():
+def test_l30_mapping_uses_declared_topic_order_and_includes_wrist_for_display():
     from linkerhand_retarget.motion.linkerforce.hand.linkerforce_l30 import RightHand
 
     hand = RightHand(FakeHandCore())
@@ -138,13 +138,13 @@ def test_l30_mapping_uses_declared_topic_order_and_skips_wrist_for_display():
     assert len(hand.g_jointpositions) == 18
     assert tuple(hand.topic_joint_names) == L30_EXPECTED_TOPIC_NAMES
     assert len(hand.mujoco_joint_arc_indices) == 21
-    assert hand.mujoco_joint_arc_indices[0] is None
+    assert hand.mujoco_joint_arc_indices[0] == 20
     assert hand.mujoco_joint_arc_indices[1:] == (
         16, 17, 18, 18,
         12, 13, 14, 14,
         8, 9, 10, 10,
         4, 5, 6, 6,
-        1, 0, 2, 3,
+        0, 1, 2, 3,
     )
 
 
@@ -189,3 +189,115 @@ def test_l30_keeps_its_own_mapper_and_product_config():
     assert hand.glove_version == "v1"
     assert hand.product_config_module.__name__.endswith("config.lffg2.l30_config")
     assert isinstance(hand.multi_state_mapper.finger_configs["thumb_rotate"]["weights"], list)
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_l30_product_switch_updates_target_poses(monkeypatch, side):
+    from linkerhand_retarget.motion.linkerforce.hand import linkerforce_l30
+    from linkerhand_retarget.motion.linkerforce.config.lffg2 import l30_config
+
+    values = [0.123] * 20
+    monkeypatch.setattr(l30_config, 'ROBOT_ORIGINAL_' + side.upper(), values)
+    hand = getattr(linkerforce_l30, side.title() + 'Hand')(FakeHandCore())
+    hand.set_product_version('LFFG2-L30-V01', '3.2.1')
+    assert hand.robot_original == values
+    assert hand.robot_original is not values
+    assert hand.robot_opose == getattr(l30_config, 'ROBOT_OPOSE_' + side.upper())
+    assert hand.robot_fist == getattr(l30_config, 'ROBOT_FIST_' + side.upper())
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('angle,expected_angle,expected_motor', [
+    (0.0, 0.0, 0), (0.35125, 0.35125, 500), (-0.35125, -0.35125, -500),
+    (1.0, 0.7025, 1000), (-1.0, -0.7025, -1000),
+])
+def test_l30_independent_wrist_reaches_model_and_motor(side, angle, expected_angle, expected_motor):
+    from linkerhand_retarget.motion.linkerforce.hand import linkerforce_l30
+    from linkerhand_retarget.mujoco_display import extract_mujoco_joint_positions, get_urdf_movable_joint_names
+    hand = getattr(linkerforce_l30, side.title() + 'Hand')(FakeHandCore())
+    hand.set_wrist_pitch(angle)
+    hand._set_g_jointpositions_from_arc()
+    urdf = _PACKAGE_DIR / f'assets/robots/hands/linker_hand/l30_{side}/linkerhand_l30_{side}.urdf'
+    positions = extract_mujoco_joint_positions(None, side, get_urdf_movable_joint_names(urdf), hand)
+    assert positions['wrist_pitch'] == pytest.approx(expected_angle)
+    assert hand.g_jointpositions[16] == expected_motor
+    assert all(v == 0 for v in hand.g_jointpositions_arc[:20])
+
+
+@pytest.mark.parametrize('angle', [float('nan'), float('inf'), -float('inf')])
+def test_l30_wrist_rejects_nonfinite_angles(angle):
+    from linkerhand_retarget.motion.linkerforce.hand.linkerforce_l30 import LeftHand
+    hand = LeftHand(FakeHandCore())
+    hand.set_wrist_pitch(0.2)
+    with pytest.raises(ValueError):
+        hand.set_wrist_pitch(angle)
+    assert hand.g_jointpositions_arc[20] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('calibrated', [False, True])
+def test_l30_wrist_survives_finger_updates(side, calibrated):
+    from linkerhand_retarget.motion.linkerforce.hand import linkerforce_l30
+    hand = getattr(linkerforce_l30, side.title() + 'Hand')(FakeHandCore())
+    hand.calibrationoriginal = [0.0] * 21
+    hand.calibrationopose = [1.0] * 21
+    hand.calibrationfistpose = [2.0] * 21
+    if calibrated:
+        hand.initialize_mapper()
+    else:
+        hand.calibrationoriginal = hand.calibrationopose = hand.calibrationfistpose = None
+    hand.set_wrist_pitch(0.35125)
+    hand.joint_update([1.0] * 21)
+    assert hand.g_jointpositions_arc[20] == pytest.approx(0.35125)
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_l30_robot_indices_match_named_urdf_joints(side):
+    from linkerhand_retarget.motion.linkerforce.hand import linkerforce_l30
+    from linkerhand_retarget.mujoco_display import get_urdf_movable_joint_names
+    hand = getattr(linkerforce_l30, side.title() + 'Hand')(FakeHandCore())
+    names = get_urdf_movable_joint_names(_PACKAGE_DIR / f'assets/robots/hands/linker_hand/l30_{side}/linkerhand_l30_{side}.urdf')
+    expected = {'thumb_rotate': 'thumb_cmc_roll', 'thumb_abduction': 'thumb_cmc_yaw',
+                'thumb_root_flexion': 'thumb_mcp', 'thumb_end_flexion': 'thumb_dip'}
+    for finger in ('index', 'middle', 'ring', 'pinky'):
+        expected[f'{finger}_roll'] = f'{finger}_mcp_roll'
+        expected[f'{finger}_root_flexion'] = f'{finger}_mcp_pitch'
+        expected[f'{finger}_end_flexion'] = f'{finger}_pip'
+    for key, joint in expected.items():
+        idx = hand.multi_state_mapper.finger_configs[key]['robot_idx']
+        assert hand.mujoco_joint_arc_indices[names.index(joint)] == idx
+        motor = linkerforce_l30.L30_MOTOR_URDF_INDICES.index(names.index(joint))
+        assert linkerforce_l30.L30_MOTOR_ARC_INDICES[motor] == idx
+    assert hand.mujoco_joint_arc_indices[names.index('wrist_pitch')] == 20
+
+
+def test_l30_wrist_command_routes_through_existing_mode_interface(monkeypatch):
+    _install_ros_stubs(monkeypatch)
+    from linkerhand_retarget.motion.linkerforce.retarget import Retarget
+    from linkerhand_retarget.motion.linkerforce.hand.linkerforce_l30 import LeftHand, RightHand
+    runtime = Retarget.__new__(Retarget)
+    runtime.node = FakeNode()
+    runtime.lefthand = LeftHand(FakeHandCore())
+    runtime.righthand = RightHand(FakeHandCore())
+    runtime.set_mode(None, {'wrist_pitch': {'left': 0.35125}})
+    assert runtime.lefthand.g_jointpositions[16] == 500
+    assert runtime.righthand.g_jointpositions[16] == 0
+    with pytest.raises(ValueError):
+        runtime.set_mode(None, {'wrist_pitch': {'left': float('nan')}})
+    assert runtime.lefthand.g_jointpositions[16] == 500
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_l30_second_pose_value_controls_thumb_roll_not_yaw(side):
+    from linkerhand_retarget.motion.linkerforce.hand import linkerforce_l30
+    from linkerhand_retarget.mujoco_display import extract_mujoco_joint_positions, get_urdf_movable_joint_names
+    hand = getattr(linkerforce_l30, side.title() + 'Hand')(FakeHandCore())
+    hand.g_jointpositions_arc = [0.0] * 21
+    hand.g_jointpositions_arc[1] = 0.74
+    hand._set_g_jointpositions_from_arc()
+    names = get_urdf_movable_joint_names(_PACKAGE_DIR / f'assets/robots/hands/linker_hand/l30_{side}/linkerhand_l30_{side}.urdf')
+    positions = extract_mujoco_joint_positions(None, side, names, hand)
+    assert positions['thumb_cmc_roll'] == pytest.approx(0.74)
+    assert positions['thumb_cmc_yaw'] == 0.0
+    assert hand.g_jointpositions[3] == 898
+    assert hand.g_jointpositions[2] == 0

@@ -2095,6 +2095,21 @@ class Retarget():
         """
         if param is None:
             param = {}
+
+        if 'wrist_pitch' in param:
+            angles = param['wrist_pitch']
+            if not isinstance(angles, dict):
+                raise ValueError("wrist_pitch must be a mapping of left/right to radians")
+            for side, angle in angles.items():
+                if side not in ('left', 'right'):
+                    raise ValueError("wrist_pitch side must be left or right")
+                if not callable(getattr(getattr(self, f'{side}hand'), 'set_wrist_pitch', None)):
+                    raise ValueError(f"{side} hand does not support independent wrist input")
+                if not math.isfinite(float(angle)):
+                    raise ValueError("wrist_pitch must be finite radians")
+            for side, angle in angles.items():
+                applied = getattr(self, f'{side}hand').set_wrist_pitch(angle)
+                self.node.get_logger().info(f"L30 {side} wrist_pitch={applied:.6f} rad")
         
         # 处理串口调试开关
         if 'serial_debug' in param:

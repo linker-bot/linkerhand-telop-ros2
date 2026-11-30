@@ -62,8 +62,8 @@ system:
   motion_type: linkerforce
   retargeting_type: projection
   rightpub: true
-  robotname_l: o30
-  robotname_r: o30
+  robotname_l: l30
+  robotname_r: l30
   sapientype: left
   usecan: false
   usegui: false
