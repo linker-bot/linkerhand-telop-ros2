@@ -65,7 +65,7 @@ class FakeProgressBar:
     def __exit__(self, _exc_type, _exc, _traceback):
         return False
 
-    def set_postfix_str(self, _value):
+    def set_description_str(self, _value):
         pass
 
     def refresh(self):
@@ -106,35 +106,14 @@ def make_hand():
 
 
 def test_calibration_progress_collects_right_only_glove(monkeypatch):
-    install_ros_stubs(monkeypatch)
-
-    from linkerhand_retarget.motion.linkerforce import retarget as retarget_module
-
-    current_time = {"value": 0.0}
-
-    def fake_time():
-        current_time["value"] += 1.0
-        return current_time["value"]
-
-    monkeypatch.setattr(retarget_module, "tqdm", FakeProgressBar)
-    monkeypatch.setattr(retarget_module.time, "time", fake_time)
-    monkeypatch.setattr(retarget_module.time, "sleep", lambda _seconds: None)
-
-    retarget = retarget_module.Retarget.__new__(retarget_module.Retarget)
-    retarget.force_reader_left = None
-    retarget.force_reader_right = SimpleNamespace(
-        handtype="Right",
-        poslist=[float(i) for i in range(20)],
-    )
-
-    retarget._calibration_with_progress(stability_window=1, stability_threshold=0.03)
-
-    assert retarget.calibration_data_left == []
-    assert len(retarget.calibration_data_right) > 0
-    assert retarget.calibration_data_right[-1] == [float(i) for i in range(20)]
+    runtime, clock = calibration_runtime(monkeypatch, ('right',))
+    assert runtime._calibration_with_progress(stability_window=1) is True
+    assert runtime.calibration_data_left == []
+    assert runtime.calibration_data_right[-1] == [1.0] * 21
+    assert clock.now >= 5
 
 
-def test_calibration_checklist_defaults_to_all_joints_even_with_hand_filter_config(monkeypatch):
+def test_calibration_checklist_uses_effective_o6_weights(monkeypatch):
     install_ros_stubs(monkeypatch)
 
     from linkerhand_retarget.motion.linkerforce.hand.linkerforce_o6 import LeftHand
@@ -144,7 +123,7 @@ def test_calibration_checklist_defaults_to_all_joints_even_with_hand_filter_conf
 
     joints = get_calibration_joint_indices(LeftHand(None))
 
-    assert joints == tuple(range(21))
+    assert joints == (1, 4, 6, 10, 14, 18)
 
 
 def test_linkerforce_hand_loads_calibration_filter_config(monkeypatch):
@@ -164,7 +143,7 @@ def test_linkerforce_hand_loads_calibration_filter_config(monkeypatch):
     assert g20_hand.calibration_filter_config["tracked_joints"] == tuple(range(21))
 
 
-def test_calibration_checklist_keeps_full_range_for_g20(monkeypatch):
+def test_calibration_checklist_uses_effective_g20_weights(monkeypatch):
     install_ros_stubs(monkeypatch)
 
     from linkerhand_retarget.motion.linkerforce.hand.linkerforce_g20 import RightHand
@@ -172,7 +151,7 @@ def test_calibration_checklist_keeps_full_range_for_g20(monkeypatch):
         get_calibration_joint_indices,
     )
 
-    assert get_calibration_joint_indices(RightHand(None)) == tuple(range(21))
+    assert get_calibration_joint_indices(RightHand(None)) == (1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20)
 
 
 def test_calibration_checklist_keeps_filter_code_behind_enable_switch():
@@ -224,7 +203,7 @@ def test_calibration_stability_metrics_ignores_joints_outside_checklist(monkeypa
     assert drift == 0.0
 
 
-def test_calibration_checklist_is_debug_only(monkeypatch):
+def test_calibration_checklist_is_visible_with_debug_provenance(monkeypatch):
     install_ros_stubs(monkeypatch)
 
     from linkerhand_retarget.motion.linkerforce import retarget as retarget_module
@@ -240,11 +219,13 @@ def test_calibration_checklist_is_debug_only(monkeypatch):
     retarget.node = FakeNode()
 
     hand = LeftHand(None)
-    retarget._log_calibration_checklist("left", hand, list(range(21)), pose_name="fist")
+    from linkerhand.calibration_checklist import get_calibration_joint_indices
+    retarget._log_calibration_checklist("left", hand, get_calibration_joint_indices(hand), pose_name="fist")
 
-    assert logger.infos == []
-    assert logger.debugs
+    assert not logger.infos
     assert "LinkerForce标定抖动检测清单" in logger.debugs[0]
+    assert logger.debugs
+    assert "来源" in logger.debugs[1]
 
 
 def test_calibration_stability_metrics_detects_tracked_joint_noise(monkeypatch):
@@ -701,3 +682,280 @@ def test_fixed_side_splay_calibration_is_versioned_and_saved(
                     expected[index] = 3.14 + (direction * math.radians(offset) if pose == "original" else 0)
             assert getattr(hand, attr) == pytest.approx(expected)
             assert saved[f"jointangle{pose}_{side}"] == pytest.approx(expected)
+
+
+class CalibrationClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+        assert self.now < 35, 'Calibration never completed or rejected stale data'
+
+
+class CalibrationReader:
+    def __init__(self, side, clock, noise_until=0, unused_noise=False, stop_at=None, hz=30):
+        self.handtype = side.title()
+        self.clock = clock
+        self.noise_until = noise_until
+        self.unused_noise = unused_noise
+        self.stop_at = stop_at
+        self.hz = hz
+        self.version = '3.2.1'
+        self.product_version = 'LFFG2-V01'
+        self.on_read = None
+        self.session = 0
+
+    def get_position_snapshot(self):
+        if self.on_read:
+            self.on_read()
+        t = self.clock.now if self.stop_at is None else min(self.clock.now, self.stop_at)
+        frame = int((t + 1e-8) * self.hz)
+        positions = [1.0] * 21
+        noisy = self.clock.now < self.noise_until if not callable(self.noise_until) else self.noise_until(self.clock.now)
+        if noisy:
+            positions[0] += 0.6 if frame % 2 else -0.6
+        if self.unused_noise:
+            positions[20] += 0.8 if frame % 2 else -0.8
+        return self.session, frame + 1, frame / self.hz, positions
+
+
+def calibration_runtime(monkeypatch, sides=('left', 'right')):
+    install_ros_stubs(monkeypatch)
+    from linkerhand_retarget.motion.linkerforce import retarget as module
+    clock = CalibrationClock()
+    monkeypatch.setattr(module.time, 'monotonic', lambda: clock.now)
+    monkeypatch.setattr(module.time, 'sleep', clock.sleep)
+    monkeypatch.setattr(module, 'tqdm', FakeProgressBar)
+    runtime = module.Retarget.__new__(module.Retarget)
+    runtime.node = SimpleNamespace(get_logger=lambda: FakeLogger())
+    for side in ('left', 'right'):
+        hand = make_hand()
+        hand.multi_state_mapper = SimpleNamespace(
+            finger_configs={'finger': {'joints': [0, 20], 'weights': [1, 0]}},
+            mapping_order=['finger'], dynamic_weight_configs={})
+        setattr(runtime, side + 'hand', hand)
+        setattr(runtime, 'force_reader_' + side, CalibrationReader(side, clock) if side in sides else None)
+    return runtime, clock
+
+
+def test_calibration_progress_moves_smoothly_with_whole_second_countdown(monkeypatch):
+    runtime, _ = calibration_runtime(monkeypatch, sides=('left',))
+    from linkerhand_retarget.motion.linkerforce import retarget as module
+
+    updates = []
+
+    class RecordingProgressBar(FakeProgressBar):
+        def __init__(self, *, total, desc, bar_format):
+            super().__init__()
+            assert total == 5.0
+            assert bar_format == "{desc} |{bar}|"
+            assert desc == "标定：等待手套数据"
+
+        def set_description_str(self, message):
+            updates.append((self.n, message))
+
+    monkeypatch.setattr(module, 'tqdm', RecordingProgressBar)
+
+    assert runtime._calibration_with_progress(stability_window=10)
+    assert updates[0] == (0.0, "标定：等待手套数据")
+    elapsed = [value for value, message in updates if "剩余" in message]
+    assert len(elapsed) >= 35
+    assert all(0 < second - first <= 0.15 for first, second in zip(elapsed, elapsed[1:]))
+    countdown = [message for _, message in updates if "剩余" in message]
+    assert list(dict.fromkeys(countdown)) == [
+        f"标定：保持姿势 · 剩余 {seconds} 秒" for seconds in range(5, 0, -1)
+    ]
+    assert updates[-1] == (5.0, "标定：完成")
+
+
+def test_per_channel_noise_cannot_be_diluted_by_other_channels(monkeypatch):
+    install_ros_stubs(monkeypatch)
+    from linkerhand_retarget.motion.linkerforce.retarget import Retarget
+    runtime = Retarget.__new__(Retarget)
+    samples = [[0.0] * 21 for _ in range(4)]
+    for i, sample in enumerate(samples):
+        sample[0] = .4 if i % 2 else -.4
+    variance, drift = runtime._calibration_stability_metrics(samples, list(range(21)))
+    assert variance == pytest.approx(.16)
+    assert drift == pytest.approx(.8)
+
+
+@pytest.mark.parametrize('sides', [('left',), ('right',), ('left', 'right')])
+def test_weighted_calibration_saves_all_channels_but_ignores_unused_noise(monkeypatch, sides):
+    runtime, clock = calibration_runtime(monkeypatch, sides)
+    for side in sides:
+        getattr(runtime, 'force_reader_' + side).unused_noise = True
+    assert runtime._calibration_with_progress(stability_window=2) is True
+    assert 5 <= clock.now < 6
+    for side in sides:
+        samples = getattr(runtime, 'calibration_data_' + side)
+        assert samples and all(len(frame) == 21 for frame in samples)
+        assert {round(frame[20], 1) for frame in samples} == {.2, 1.8}
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_either_hand_noise_delays_shared_stability_timer(monkeypatch, side):
+    runtime, clock = calibration_runtime(monkeypatch)
+    getattr(runtime, 'force_reader_' + side).noise_until = 2
+    assert runtime._calibration_with_progress(stability_window=2) is True
+    assert 7 <= clock.now < 8
+
+
+def test_separate_stable_intervals_cannot_be_combined(monkeypatch):
+    runtime, clock = calibration_runtime(monkeypatch)
+    runtime.force_reader_left.noise_until = lambda t: 3 <= t < 9
+    runtime.force_reader_right.noise_until = 3
+    assert runtime._calibration_with_progress(stability_window=2) is True
+    assert 14 <= clock.now < 15
+
+
+def test_midway_noise_resets_stable_samples_and_time(monkeypatch):
+    runtime, clock = calibration_runtime(monkeypatch)
+    runtime.force_reader_left.noise_until = lambda t: 2 <= t < 3
+    assert runtime._calibration_with_progress(stability_window=2) is True
+    assert 8 <= clock.now < 9
+    assert all(sample[0] == 1.0 for sample in runtime.calibration_data_left)
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_stale_positions_abort_both_sides_without_partial_results(monkeypatch, side):
+    runtime, clock = calibration_runtime(monkeypatch)
+    getattr(runtime, 'force_reader_' + side).stop_at = 2
+    assert runtime._calibration_with_progress(stability_window=2) is False
+    assert 2.5 <= clock.now < 3
+    assert runtime.calibration_data_left == runtime.calibration_data_right == []
+
+
+def test_slower_hand_only_adds_new_paired_samples(monkeypatch):
+    runtime, clock = calibration_runtime(monkeypatch)
+    runtime.force_reader_right.hz = 10
+    assert runtime._calibration_with_progress(stability_window=2) is True
+    assert 50 <= len(runtime.calibration_data_left) <= 53
+    assert len(runtime.calibration_data_left) == len(runtime.calibration_data_right)
+
+
+@pytest.mark.parametrize('change', ['disconnect', 'config'])
+def test_disconnect_or_configuration_change_aborts_calibration(monkeypatch, change):
+    runtime, clock = calibration_runtime(monkeypatch)
+    def mutate():
+        if clock.now >= 2:
+            if change == 'disconnect':
+                runtime.force_reader_right.handtype = None
+            else:
+                runtime.righthand.multi_state_mapper.finger_configs['finger']['weights'] = [0, 1]
+    runtime.force_reader_right.on_read = mutate
+    assert runtime._calibration_with_progress(stability_window=2) is False
+    assert clock.now < 3
+    assert runtime.calibration_data_left == runtime.calibration_data_right == []
+
+
+def test_no_valid_position_frame_cannot_calibrate(monkeypatch):
+    runtime, clock = calibration_runtime(monkeypatch, ('left',))
+    runtime.force_reader_left.get_position_snapshot = lambda: (0, 0, None, [0.0] * 21)
+    assert runtime._calibration_with_progress(stability_window=2) is False
+    assert .5 <= clock.now < 1
+
+
+@pytest.mark.parametrize('samples,indices', [([], [0]), ([[0.] * 21], []),
+    ([[float('nan')] * 21], [0]), ([[0.] * 20], [0]), ([[0.] * 21], [21])])
+def test_invalid_stability_inputs_are_not_reported_stable(monkeypatch, samples, indices):
+    install_ros_stubs(monkeypatch)
+    from linkerhand_retarget.motion.linkerforce.retarget import Retarget
+    with pytest.raises(ValueError):
+        Retarget.__new__(Retarget)._calibration_stability_metrics(samples, indices)
+
+
+def test_frame_arriving_during_snapshot_read_is_not_future_data(monkeypatch):
+    runtime, clock = calibration_runtime(monkeypatch, ('left',))
+    reader = runtime.force_reader_left
+    original = reader.get_position_snapshot
+    def receive_during_read():
+        clock.now += .001
+        session, sequence, _, positions = original()
+        return session, sequence, clock.now, positions
+    reader.get_position_snapshot = receive_during_read
+    assert runtime._calibration_with_progress(stability_window=2) is True
+
+
+def test_serial_session_reset_is_rejected_even_when_sequence_has_caught_up(monkeypatch):
+    runtime, clock = calibration_runtime(monkeypatch)
+    def reconnect():
+        if clock.now >= 2:
+            runtime.force_reader_left.session = 1
+    runtime.force_reader_left.on_read = reconnect
+    assert runtime._calibration_with_progress(stability_window=2) is False
+    assert clock.now < 3
+    assert runtime.calibration_data_left == runtime.calibration_data_right == []
+
+
+def test_equal_value_product_reapplication_aborts_current_interval(monkeypatch):
+    runtime, clock = calibration_runtime(monkeypatch)
+    def reapply():
+        if clock.now >= 2:
+            runtime.lefthand._product_config_generation = 1
+    runtime.force_reader_left.on_read = reapply
+    assert runtime._calibration_with_progress(stability_window=2) is False
+    assert clock.now < 3
+
+
+@pytest.mark.parametrize('change', ['session', 'config', 'new_side'])
+def test_calibration_run_cannot_mix_poses_from_different_contexts(monkeypatch, change):
+    runtime, clock = calibration_runtime(monkeypatch, ('left',))
+    runtime.show_fist_calibration = False
+    runtime.fist_extend_ratio = .5
+    runtime.calibration_in_progress = False
+    saved = []
+    collected = []
+    def collect(_window):
+        collected.append(runtime._current_calibration_pose)
+        runtime.calibration_data_left = [[1.0] * 21]
+        runtime.calibration_data_right = []
+        if change == 'session':
+            runtime.force_reader_left.session += 1
+        elif change == 'config':
+            runtime.lefthand._product_config_generation = 1
+        else:
+            runtime.force_reader_right = CalibrationReader('right', clock)
+        return True
+    monkeypatch.setattr(runtime, '_calibration_with_progress', collect)
+    monkeypatch.setattr(runtime, '_save_to_tmp', lambda: saved.append(True) or True)
+    assert runtime.run_calibration() is False
+    assert saved == []
+    assert collected == ['opose']
+    assert runtime.calibration_in_progress is False
+
+
+def test_real_serial_frames_drive_mixed_l6_g20_calibration_without_hardware(monkeypatch):
+    import array
+    import struct
+    from linkerhand.linkerforce import ForceSerialReader, FrameHandler, CommandCode
+    from linkerhand.constants import HandType
+    from linkerhand_retarget.motion.linkerforce.hand.linkerforce_l6 import LeftHand
+    from linkerhand_retarget.motion.linkerforce.hand.linkerforce_g20 import RightHand
+    runtime, clock = calibration_runtime(monkeypatch)
+    runtime.lefthand, runtime.righthand = LeftHand(None), RightHand(None)
+    runtime.lefthand.set_product_version('LFFG2-V01', '3.2.1')
+    runtime.righthand.set_product_version(None, '2.1.0')
+    for side in ('left', 'right'):
+        reader = ForceSerialReader(HandType[side])
+        reader.handtype = side.title()
+        setattr(runtime, 'force_reader_' + side, reader)
+    def emit():
+        values = [90.0] * 21
+        values[3] = 45.0 if int(clock.now * 30 + 1e-6) % 2 else 135.0
+        frame = array.array('B', FrameHandler.pack_data(CommandCode.POSITION_QUERY.value,
+                                                       struct.pack('<21f', *values)))
+        runtime.force_reader_left._on_data_received(frame)
+        runtime.force_reader_right._on_data_received(frame)
+    def sleep(seconds):
+        clock.sleep(seconds)
+        emit()
+    from linkerhand_retarget.motion.linkerforce import retarget as module
+    monkeypatch.setattr(module.time, 'sleep', sleep)
+    emit()
+    assert runtime._calibration_with_progress(stability_window=2) is True
+    assert clock.now >= 5
+    assert len(runtime.calibration_data_left) == len(runtime.calibration_data_right)
+    assert len(runtime.calibration_data_left[-1]) == 21
+    assert max(row[3] for row in runtime.calibration_data_right) > min(row[3] for row in runtime.calibration_data_right)

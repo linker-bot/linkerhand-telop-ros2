@@ -47,6 +47,7 @@ import math
 import yaml
 from linkerhand.calibration_checklist import (
     get_calibration_joint_indices,
+    get_hand_calibration_checklist,
     get_calibration_skipped_joint_indices,
     normalize_calibration_filter_config,
 )
@@ -1395,29 +1396,49 @@ class Retarget():
         is_stable = var_left < threshold and var_right < threshold
         return is_stable, max(var_left, var_right)
 
+    def _calibration_stability_details(self, samples, tracked_joints):
+        data = np.asarray(samples, dtype=float)
+        indices = list(tracked_joints)
+        if (data.ndim != 2 or data.shape[0] == 0 or data.shape[1] != 21
+                or not np.isfinite(data).all() or not indices
+                or any(isinstance(j, bool) or not isinstance(j, (int, np.integer))
+                       or not 0 <= j < 21 for j in indices)):
+            raise ValueError("Calibration requires finite 21-channel samples and valid tracked indices")
+        selected = data[:, indices]
+        variances = np.var(selected, axis=0)
+        drifts = np.abs(selected[-1] - selected[0])
+        return {
+            "variance": float(variances.max()), "drift": float(drifts.max()),
+            "variance_joint": indices[int(variances.argmax())],
+            "drift_joint": indices[int(drifts.argmax())],
+            "channels": {joint: {"variance": float(v), "drift": float(d)}
+                         for joint, v, d in zip(indices, variances, drifts)},
+        }
+
     def _calibration_stability_metrics(self, samples, tracked_joints):
-        if not samples:
-            return 0.0, 0.0
+        details = self._calibration_stability_details(samples, tracked_joints)
+        return details["variance"], details["drift"]
 
-        data_array = np.array(samples, dtype=float)
-        if data_array.ndim != 2 or data_array.shape[0] == 0:
-            return 0.0, 0.0
-
-        valid_indices = [
-            idx for idx in tracked_joints
-            if 0 <= int(idx) < data_array.shape[1]
-        ]
-        if not valid_indices:
-            return 0.0, 0.0
-
-        filtered = data_array[:, valid_indices]
-        variance = float(np.var(filtered, axis=0).mean())
-        drift = float(np.abs(filtered[-1] - filtered[0]).mean())
-        return variance, drift
+    @staticmethod
+    def _calibration_mapping_signature(hand, reader):
+        mapper = hand.multi_state_mapper
+        return copy.deepcopy((
+            getattr(hand, "product_family", None), getattr(hand, "glove_version", None),
+            getattr(hand, "product_type", None), getattr(hand, "product_config_module", None).__name__
+            if getattr(hand, "product_config_module", None) else None,
+            getattr(reader, "version", None), getattr(reader, "product_version", None),
+            getattr(hand, "_product_config_generation", 0),
+            mapper.finger_configs, mapper.mapping_order,
+            getattr(mapper, "dynamic_weight_configs", {}),
+        ))
 
     def _log_calibration_checklist(self, side, hand, tracked_joints, pose_name=None, total_joints=21):
         node = getattr(self, "node", None)
         if node is None or not hasattr(node, "get_logger"):
+            return
+
+        log_debug = getattr(node.get_logger(), "debug", None)
+        if not callable(log_debug):
             return
 
         config = normalize_calibration_filter_config(
@@ -1437,13 +1458,16 @@ class Retarget():
         ) or "无"
 
         pose_desc = pose_name or "default"
-        log_debug = getattr(node.get_logger(), "debug", None)
-        if callable(log_debug):
-            log_debug(
-                f"LinkerForce标定抖动检测清单: hand={side}, pose={pose_desc}, "
-                f"tracked_count={len(tracked_joints)}, tracked=[{tracked_desc}], "
-                f"skipped=[{skipped_desc}]"
-            )
+        module = getattr(hand, "product_config_module", None)
+        log_debug(
+            f"LinkerForce标定抖动检测清单: hand={side}, pose={pose_desc}, "
+            f"family={getattr(hand, 'product_family', 'unknown')}, "
+            f"version={getattr(hand, 'glove_version', 'unknown')}, "
+            f"config={getattr(module, '__name__', 'runtime mapper')}, "
+            f"tracked_count={len(tracked_joints)}, tracked=[{tracked_desc}], "
+            f"skipped=[{skipped_desc}]; 检测通道由正权重自动生成，旧手工清单不参与选择"
+        )
+        log_debug(f"LinkerForce标定检测来源: {get_hand_calibration_checklist(hand)['sources']}")
 
     def _is_reader_connected(self, hand):
         reader = getattr(self, f"force_reader_{hand}", None)
@@ -1460,129 +1484,132 @@ class Retarget():
     def _initialize_ready_mappers(self):
         if self._has_complete_calibration(self.righthand):
             self.righthand.initialize_mapper()
-        else:
+        elif self._is_reader_connected("right"):
             self.node.get_logger().warn("右手标定数据不完整，跳过右手映射器初始化")
 
         if self._has_complete_calibration(self.lefthand):
             self.lefthand.initialize_mapper()
-        else:
+        elif self._is_reader_connected("left"):
             self.node.get_logger().warn("左手标定数据不完整，跳过左手映射器初始化")
     
     def _calibration_with_progress(self, stability_window=30, stability_threshold=0.03, pose_name=None):
-        """
-        带稳定性检测的标定数据采集
-        
-        Args:
-            stability_window: 稳定性检测窗口（帧数）
-            stability_threshold: 稳定性阈值
-        """
+        """Collect full glove frames during one shared, continuously stable interval."""
         self.calibration_data_left = []
         self.calibration_data_right = []
 
-        left_valid = self._is_reader_connected("left")
-        right_valid = self._is_reader_connected("right")
+        def fail(reason):
+            logger = getattr(getattr(self, "node", None), "get_logger", lambda: None)()
+            if logger is not None:
+                logger.error(f"标定采集失败: {reason}")
+            else:
+                print(f"标定采集失败: {reason}")
+            return False
 
-        if not left_valid and not right_valid:
-            print(f"{Fore.RED}没有可用的手套数据，无法采集标定样本{Fore.RESET}")
-            return
-
-        left_reader = self.force_reader_left if left_valid else None
-        right_reader = self.force_reader_right if right_valid else None
+        participants = [side for side in ("left", "right") if self._is_reader_connected(side)]
+        if not participants:
+            return fail("没有可用的手套数据")
+        if stability_window < 1 or not math.isfinite(stability_threshold) or stability_threshold <= 0:
+            return fail("稳定窗口和阈值必须为正数")
         pose_name = pose_name or getattr(self, "_current_calibration_pose", None)
-        left_hand = getattr(self, "lefthand", None)
-        right_hand = getattr(self, "righthand", None)
-        left_tracked_joints = get_calibration_joint_indices(left_hand, pose=pose_name)
-        right_tracked_joints = get_calibration_joint_indices(right_hand, pose=pose_name)
-        if left_valid:
-            self._log_calibration_checklist("left", left_hand, left_tracked_joints, pose_name=pose_name)
-        if right_valid:
-            self._log_calibration_checklist("right", right_hand, right_tracked_joints, pose_name=pose_name)
+        readers, hands, tracked, signatures, sessions = {}, {}, {}, {}, {}
+        try:
+            for side in participants:
+                readers[side] = getattr(self, f"force_reader_{side}")
+                hands[side] = getattr(self, f"{side}hand")
+                tracked[side] = get_calibration_joint_indices(hands[side], pose=pose_name)
+                signatures[side] = self._calibration_mapping_signature(hands[side], readers[side])
+                sessions[side] = readers[side].get_position_snapshot()[0]
+                self._log_calibration_checklist(side, hands[side], tracked[side], pose_name=pose_name)
+        except (ValueError, AttributeError, TypeError) as error:
+            return fail(f"配置无效: {error}")
 
-        temp_buffer_left = []
-        temp_buffer_right = []
-        
-        stability_samples = []
+        buffers = {side: [] for side in participants}
+        consumed = {side: 0 for side in participants}
+        samples = []
         stable_start = None
-        collected_duration = 0
+        started = time.monotonic()
+        variance_threshold = drift_threshold = stability_threshold
         target_stable_duration = 5.0
-        
-        with tqdm(total=100, desc=f"{Fore.CYAN}标定进度{Fore.RESET}",
-                  bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{postfix}]",
-                  postfix="") as pbar:
-            while collected_duration < target_stable_duration:
-                left_pos = copy.deepcopy(left_reader.poslist) if left_valid else None
-                right_pos = copy.deepcopy(right_reader.poslist) if right_valid else None
 
-                if left_valid:
-                    temp_buffer_left.append(left_pos)
-                if right_valid:
-                    temp_buffer_right.append(right_pos)
+        with tqdm(total=target_stable_duration, desc="标定：等待手套数据",
+                  bar_format="{desc} |{bar}|") as pbar:
+            last_display = -math.inf
 
-                if left_valid and len(temp_buffer_left) > stability_window:
-                    temp_buffer_left.pop(0)
-                if right_valid and len(temp_buffer_right) > stability_window:
-                    temp_buffer_right.pop(0)
+            def show_progress(message, elapsed=0.0):
+                nonlocal last_display
+                now = time.monotonic()
+                if elapsed >= target_stable_duration or now - last_display >= 0.1:
+                    pbar.n = elapsed
+                    pbar.set_description_str(f"标定：{message}")
+                    last_display = now
 
-                ready_counts = []
-                if left_valid:
-                    ready_counts.append(len(temp_buffer_left))
-                if right_valid:
-                    ready_counts.append(len(temp_buffer_right))
+            while True:
+                now = time.monotonic()
+                snapshots = {}
+                for side in participants:
+                    reader = readers[side]
+                    if not self._is_reader_connected(side):
+                        return fail(f"{side} 手套断连或身份改变，请重新开始标定")
+                    if signatures[side] != self._calibration_mapping_signature(hands[side], reader):
+                        return fail(f"{side} 产品/映射配置改变，请重新开始标定")
+                    session, sequence, received_at, positions = reader.get_position_snapshot()
+                    if session != sessions[side]:
+                        return fail(f"{side} 位置会话重置，请重新开始标定")
+                    frame_now = time.monotonic()
+                    if received_at is None:
+                        if frame_now - started >= 0.5:
+                            return fail(f"{side} 超过 0.5s 未收到有效位置帧")
+                    elif (not math.isfinite(received_at) or received_at > frame_now + 1e-6
+                          or frame_now - received_at > 0.5):
+                        return fail(f"{side} 有效位置帧已过期（0.5s），请检查连接")
+                    if sequence < consumed[side]:
+                        return fail(f"{side} 位置会话重置，请重新开始标定")
+                    snapshots[side] = (sequence, received_at, positions)
 
-                if min(ready_counts) < stability_window:
-                    pbar.set_postfix_str(f"{Fore.YELLOW}等待数据 {min(ready_counts)}/{stability_window}{Fore.RESET}")
-                    pbar.refresh()
+                # Never append the faster side's old counterpart or finish on cached frames.
+                if any(stamp is None or seq <= consumed[side]
+                       for side, (seq, stamp, _) in snapshots.items()):
+                    show_progress("等待手套数据")
                     time.sleep(1.0 / 30)
                     continue
 
-                variances = []
-                drifts = []
-                if left_valid:
-                    variance_left, drift_left = self._calibration_stability_metrics(
-                        temp_buffer_left,
-                        left_tracked_joints,
-                    )
-                    variances.append(variance_left)
-                    drifts.append(drift_left)
-                if right_valid:
-                    variance_right, drift_right = self._calibration_stability_metrics(
-                        temp_buffer_right,
-                        right_tracked_joints,
-                    )
-                    variances.append(variance_right)
-                    drifts.append(drift_right)
+                for side, (sequence, _, positions) in snapshots.items():
+                    try:
+                        self._calibration_stability_metrics([positions], tracked[side])
+                    except (ValueError, TypeError) as error:
+                        return fail(f"{side} 位置帧无效: {error}")
+                    consumed[side] = sequence
+                    buffers[side].append(list(positions))
+                    if len(buffers[side]) > stability_window:
+                        buffers[side].pop(0)
+                count = min(len(buffer) for buffer in buffers.values())
+                if count < stability_window:
+                    show_progress("等待手套数据")
+                    time.sleep(1.0 / 30)
+                    continue
 
-                variance = max(variances)
-                drift = max(drifts)
-                
-                is_stable = (variance < stability_threshold and drift < stability_threshold)
-                
-                if is_stable:
+                now = time.monotonic()
+                details = {side: self._calibration_stability_details(buffers[side], tracked[side])
+                           for side in participants}
+                stable = all(d["variance"] < variance_threshold and d["drift"] < drift_threshold
+                             for d in details.values())
+                if stable:
                     if stable_start is None:
-                        stable_start = time.time()
-                    
-                    stability_samples.append((left_pos, right_pos))
-                    collected_duration = time.time() - stable_start
-                    
-                    progress = min(100, int(collected_duration / target_stable_duration * 100))
-                    pbar.n = progress
-                    pbar.last_print_n = progress
-                    pbar.set_postfix_str(f"{Fore.GREEN}稳定 {collected_duration:.1f}s var={variance:.3f} drift={drift:.3f}{Fore.RESET}")
+                        stable_start = now
+                    samples.append({side: list(snapshots[side][2]) for side in participants})
+                    duration = now - stable_start
+                    if duration >= target_stable_duration:
+                        show_progress("完成", target_stable_duration)
+                        for side in participants:
+                            setattr(self, f"calibration_data_{side}", [sample[side] for sample in samples])
+                        return True
+                    remaining = math.ceil(target_stable_duration - duration)
+                    show_progress(f"保持姿势 · 剩余 {remaining} 秒", duration)
                 else:
                     stable_start = None
-                    stability_samples = []
-                    collected_duration = 0
-                    pbar.n = 0
-                    pbar.last_print_n = 0
-                    pbar.set_postfix_str(f"{Fore.YELLOW}等待稳定 var={variance:.3f} drift={drift:.3f}{Fore.RESET}")
-                
-                pbar.refresh()
+                    samples.clear()
+                    show_progress("请稳住手势")
                 time.sleep(1.0 / 30)
-        
-        if len(stability_samples) > 0:
-            self.calibration_data_left = [s[0] for s in stability_samples if s[0] is not None]
-            self.calibration_data_right = [s[1] for s in stability_samples if s[1] is not None]
-            print(f"{Fore.GREEN}采集完成，有效样本: {len(stability_samples)} 帧{Fore.RESET}")
 
     def run_calibration(self):
         """
@@ -1597,6 +1624,31 @@ class Retarget():
             self.calibration_in_progress = False
             return False
         
+        def context():
+            result = {}
+            for side in ("left", "right"):
+                if self._is_reader_connected(side):
+                    reader, hand = getattr(self, f"force_reader_{side}"), getattr(self, f"{side}hand")
+                    snapshot = getattr(reader, "get_position_snapshot", None)
+                    result[side] = (id(reader), id(hand), snapshot()[0] if callable(snapshot) else None,
+                        self._calibration_mapping_signature(hand, reader)
+                        if getattr(hand, "multi_state_mapper", None) is not None else None)
+            return result
+
+        run_context = context()
+
+        def collect_pose():
+            if context() == run_context:
+                result = self._calibration_with_progress(10)
+                if result is False:
+                    return False
+                if context() == run_context:
+                    return True
+            self.calibration_data_left = []
+            self.calibration_data_right = []
+            self.node.get_logger().error("标定期间设备/映射配置改变，不能混合不同会话的姿态，请重新标定")
+            return False
+
         self.calibration_in_progress = True
         
         # ===== 标定顺序 =====
@@ -1609,12 +1661,12 @@ class Retarget():
             # ===== 第一步：握拳标定 (对应0) =====
             self.calibration_data_left = []
             self.calibration_data_right = []
-            print(f"\n{Fore.YELLOW}{'='*50}{Fore.RESET}")
-            print(f"{Fore.YELLOW}【标定 1/{total_steps}】请握紧拳头 (对应电机值0){Fore.RESET}")
-            print(f"{Fore.YELLOW}{'='*50}{Fore.RESET}\n")
+            print(f"{Fore.YELLOW}【标定 1/{total_steps}】请握拳{Fore.RESET}")
 
             self._current_calibration_pose = "fist"
-            self._calibration_with_progress(10)
+            if not collect_pose():
+                self.calibration_in_progress = False
+                return False
 
             fist_ok = True
             if left_valid:
@@ -1636,12 +1688,12 @@ class Retarget():
             # ===== 第二步：O型标定 (对应中间值) =====
             self.calibration_data_left = []
             self.calibration_data_right = []
-            print(f"\n{Fore.MAGENTA}{'='*50}{Fore.RESET}")
-            print(f"{Fore.MAGENTA}【标定 2/{total_steps}】请保持O型手势 (对应电机中间值){Fore.RESET}")
-            print(f"{Fore.MAGENTA}{'='*50}{Fore.RESET}\n")
+            print(f"{Fore.MAGENTA}【标定 2/{total_steps}】请保持 O 型手势{Fore.RESET}")
 
             self._current_calibration_pose = "opose"
-            self._calibration_with_progress(10)
+            if not collect_pose():
+                self.calibration_in_progress = False
+                return False
 
             opose_ok = True
             if left_valid:
@@ -1663,12 +1715,12 @@ class Retarget():
             # ===== 第三步：五指张开标定 (对应255) =====
             self.calibration_data_left = []
             self.calibration_data_right = []
-            print(f"\n{Fore.GREEN}{'='*50}{Fore.RESET}")
-            print(f"{Fore.GREEN}【标定 3/{total_steps}】请保持五指张开姿势 (对应电机值255){Fore.RESET}")
-            print(f"{Fore.GREEN}{'='*50}{Fore.RESET}\n")
+            print(f"{Fore.GREEN}【标定 3/{total_steps}】请张开五指并保持{Fore.RESET}")
 
             self._current_calibration_pose = "original"
-            self._calibration_with_progress(10)
+            if not collect_pose():
+                self.calibration_in_progress = False
+                return False
 
             open_ok = True
             if left_valid:
@@ -1690,12 +1742,12 @@ class Retarget():
             # ===== 第一步：O型标定 (对应中间值) =====
             self.calibration_data_left = []
             self.calibration_data_right = []
-            print(f"\n{Fore.MAGENTA}{'='*50}{Fore.RESET}")
-            print(f"{Fore.MAGENTA}【标定 1/{total_steps}】请保持O型手势 (对应电机中间值){Fore.RESET}")
-            print(f"{Fore.MAGENTA}{'='*50}{Fore.RESET}\n")
+            print(f"{Fore.MAGENTA}【标定 1/{total_steps}】请保持 O 型手势{Fore.RESET}")
 
             self._current_calibration_pose = "opose"
-            self._calibration_with_progress(10)
+            if not collect_pose():
+                self.calibration_in_progress = False
+                return False
 
             opose_ok = True
             if left_valid:
@@ -1717,12 +1769,12 @@ class Retarget():
             # ===== 第二步：五指张开标定 (对应255) =====
             self.calibration_data_left = []
             self.calibration_data_right = []
-            print(f"\n{Fore.GREEN}{'='*50}{Fore.RESET}")
-            print(f"{Fore.GREEN}【标定 2/{total_steps}】请保持五指张开姿势 (对应电机值255){Fore.RESET}")
-            print(f"{Fore.GREEN}{'='*50}{Fore.RESET}\n")
+            print(f"{Fore.GREEN}【标定 2/{total_steps}】请张开五指并保持{Fore.RESET}")
 
             self._current_calibration_pose = "original"
-            self._calibration_with_progress(10)
+            if not collect_pose():
+                self.calibration_in_progress = False
+                return False
 
             open_ok = True
             if left_valid:
@@ -1745,9 +1797,7 @@ class Retarget():
         self._apply_fixed_side_splay_calibration()
         # ===== 保存标定数据 =====
         if self._save_to_tmp():
-            print(f"\n{Fore.GREEN}{'='*50}{Fore.RESET}")
             print(f"{Fore.GREEN}【标定完成】{'三个' if self.show_fist_calibration else '两个'}姿势数据已保存{Fore.RESET}")
-            print(f"{Fore.GREEN}{'='*50}{Fore.RESET}\n")
         
         self.calibration_in_progress = False
         self._current_calibration_pose = None
@@ -1775,7 +1825,7 @@ class Retarget():
                 hand.calibrationoriginal[index] = 3.14 + direction * math.radians(degrees)
                 hand.calibrationopose[index] = 3.14
                 hand.calibrationfistpose[index] = 3.14
-            self.node.get_logger().info(
+            self.node.get_logger().debug(
                 f"[固定侧摆标定] {side} 固件 {reader.version}，通道 [5, 9, 13, 17] 已应用固定值"
             )
 
@@ -1801,7 +1851,7 @@ class Retarget():
             calculated.append(hand_label)
 
         if calculated:
-            self.node.get_logger().info(
+            self.node.get_logger().debug(
                 f"[自动计算] {','.join(calculated)}握拳值已从 O型延伸 {ratio*100:.0f}% 生成"
             )
 
@@ -1910,7 +1960,6 @@ class Retarget():
                     self.node.get_logger().warning("左手未能正确标定,采用上一次的标定内容。")
             json_str = json.dumps(data, indent=2)
             TMP_FILE_PATH.write_text(json_str)
-            self.node.get_logger().info("标定数据保存成功")
             return True
         except Exception as e:
             self.node.get_logger().error(f"保存失败: {e}")

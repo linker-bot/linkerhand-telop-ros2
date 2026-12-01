@@ -6,12 +6,16 @@ from linkerhand_retarget.motion.linkerforce.hand.simple_linear_mapper import (
     resolve_linkerforce_product,
 )
 from types import SimpleNamespace
+import copy
+import numpy as np
 import pytest
+from linkerhand.handcoreex import DynamicWeightMultiStateLinearMapper
 
 
 def _flat_config():
     return {
         "thumb": {
+            "joints": [0, 1],
             "weights": {
                 "v1": [1, 0],
                 "v2": [0, 1],
@@ -139,3 +143,136 @@ def test_apply_product_config_loads_selected_family_module():
     assert hand.glove_version == "v1"
     assert hand.product_config_module.__name__.endswith("config.lffg2.g20_config")
     assert mapper.finger_configs["thumb_end_flexion"]["extended_mapping"]["scale_factor"] == 0.8
+
+
+@pytest.mark.parametrize("firmware,version", [("3.1.3", "v1"), ("2.1.0", "v2")])
+def test_resolver_selects_current_version_in_dynamic_branches(firmware, version):
+    configs = _flat_config()
+    configs["thumb"]["dynamic_weight"] = {
+        "trigger_finger": "thumb",
+        "threshold": 0.3,
+        "low_weight_config": {
+            "joints": [2, 3],
+            "weights": {"v1": [0.3, 0.7], "v2": [0.8, 0.2]},
+            "reverse_motion": {"v1": True, "v2": False},
+        },
+        "high_weight_config": {
+            "weights": {"v1": [0.6, 0.4], "v2": [0.1, 0.9]},
+            "reverse_motion": {"v1": False, "v2": True},
+        },
+    }
+    original = copy.deepcopy(configs)
+
+    resolved = resolve_linkerforce_finger_configs(configs, None, firmware)["thumb"]
+
+    for field in ("weights", "reverse_motion"):
+        assert resolved[field] == original["thumb"][field][version]
+        for branch in ("low_weight_config", "high_weight_config"):
+            assert resolved["dynamic_weight"][branch][field] == (
+                original["thumb"]["dynamic_weight"][branch][field][version]
+            )
+    assert configs == original
+    resolved["dynamic_weight"]["low_weight_config"]["joints"].append(4)
+    assert configs == original
+
+
+@pytest.mark.parametrize(
+    "branch,expected",
+    [
+        ({"weights": [0.2, 0.8], "reverse_motion": False},
+         {"weights": [0.2, 0.8], "reverse_motion": False}),
+        ({"weights": {"v2": [0.2, 0.8]}, "reverse_motion": {"v2": True}},
+         {"weights": [0.2, 0.8], "reverse_motion": True}),
+        ({"weights": {"legacy": [0.2, 0.8]}}, {"weights": {"legacy": [0.2, 0.8]}}),
+        ({"joints": [4, 5]}, {"joints": [4, 5]}),
+        ({}, {}),
+    ],
+)
+def test_dynamic_resolution_preserves_fallback_and_inherited_fields(branch, expected):
+    configs = _flat_config()
+    configs["thumb"]["dynamic_weight"] = {"low_weight_config": branch}
+    original = copy.deepcopy(configs)
+
+    resolved = resolve_linkerforce_finger_configs(configs, None, "3.1.3")["thumb"]
+
+    assert resolved["dynamic_weight"] == {
+        "low_weight_config": {"joints": [0, 1], "weights": [1, 0], **expected}
+    }
+    assert resolved["weights"] == [1, 0]
+    assert resolved["reverse_motion"] is False
+    assert configs == original
+
+
+@pytest.mark.parametrize("firmware", ["3.1.3", "2.1.0"])
+def test_apply_registers_resolved_dynamic_configs(firmware):
+    module = load_linkerforce_config("l20", None, firmware)
+    original = copy.deepcopy(module.FINGER_CONFIGS)
+    registered = {}
+    mapper = SimpleNamespace(
+        finger_configs={},
+        dynamic_weight_configs={"stale": {}},
+        set_dynamic_weight_config=registered.__setitem__,
+    )
+    hand = SimpleNamespace(multi_state_mapper=mapper)
+
+    apply_linkerforce_product_config(hand, "l20", "right", None, firmware)
+
+    dynamic = mapper.finger_configs["thumb_root_flexion"]["dynamic_weight"]
+    assert registered == {"thumb_root_flexion": dynamic}
+    assert isinstance(registered["thumb_root_flexion"]["low_weight_config"]["weights"], list)
+    assert isinstance(registered["thumb_root_flexion"]["high_weight_config"]["reverse_motion"], bool)
+    assert mapper.dynamic_weight_configs == {}
+    assert module.FINGER_CONFIGS == original
+
+
+def test_same_product_reapplication_increments_config_generation():
+    hand = SimpleNamespace(multi_state_mapper=SimpleNamespace(finger_configs={}))
+
+    apply_linkerforce_product_config(hand, "l20", "right", None, "3.1.3")
+    assert hand._product_config_generation == 1
+    first_config = copy.deepcopy(hand.multi_state_mapper.finger_configs)
+
+    apply_linkerforce_product_config(hand, "l20", "right", None, "3.1.3")
+    assert hand._product_config_generation == 2
+    assert hand.multi_state_mapper.finger_configs == first_config
+
+
+@pytest.mark.parametrize("low_branch", [{"weights": [0, 1]}, {"joints": [0, 1]}, {}])
+def test_real_dynamic_mapper_inherits_missing_low_branch_fields(low_branch):
+    configs = {"thumb": {
+        "joints": [0, 1], "weights": {"v1": [1, 0], "v2": [0, 1]},
+        "robot_idx": 0,
+        "dynamic_weight": {
+            "trigger_finger": "thumb", "threshold": 0.9,
+            "low_weight_config": low_branch,
+        },
+    }}
+    original = copy.deepcopy(configs)
+    resolved = resolve_linkerforce_finger_configs(configs, None, "3.1.3")
+    mapper = DynamicWeightMultiStateLinearMapper(resolved, ["thumb"])
+    mapper.add_state("original", [0, 0], [0])
+    mapper.add_state("fist", [1, 1], [10])
+    mapper.set_state_order(["original", "fist"])
+    mapper.set_dynamic_weight_config("thumb", resolved["thumb"]["dynamic_weight"])
+
+    output = mapper._map_finger_dynamic_weight(
+        np.array([0.2, 0.6]), "thumb", resolved["thumb"]["dynamic_weight"],
+        resolved["thumb"],
+    )
+
+    assert output == pytest.approx(6 if "weights" in low_branch else 2)
+    assert "high_weight_config" not in resolved["thumb"]["dynamic_weight"]
+    assert configs == original
+
+
+def test_omitted_entire_low_branch_uses_resolved_base_at_runtime():
+    configs = {'finger': {'joints': [0, 1], 'weights': {'v1': [1, 0], 'v2': [0, 1]},
+        'robot_idx': 0, 'dynamic_weight': {'trigger_finger': 'finger', 'threshold': .9}}}
+    resolved = resolve_linkerforce_finger_configs(configs, None, '3.1.3')
+    mapper = DynamicWeightMultiStateLinearMapper(resolved, ['finger'])
+    mapper.add_state('original', [0, 0], [0])
+    mapper.add_state('fist', [1, 1], [10])
+    mapper.set_state_order(['original', 'fist'])
+    assert mapper._map_finger_dynamic_weight(np.array([.2, .6]), 'finger',
+        resolved['finger']['dynamic_weight'], resolved['finger']) == pytest.approx(2)
+    assert 'low_weight_config' not in configs['finger']['dynamic_weight']

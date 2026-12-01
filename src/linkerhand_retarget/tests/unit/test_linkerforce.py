@@ -913,3 +913,116 @@ class TestForceSerialReaderWrites:
         assert serial_port.write_count == 1
         assert reader.handtype == "Right"
         assert reader.version == "1.2.3"
+
+
+class TestForceSerialReaderPositionSnapshot:
+    @staticmethod
+    def position_frame(degrees=90.0):
+        return array.array("B", FrameHandler.pack_data(
+            CommandCode.POSITION_QUERY.value, struct.pack("<21f", *([degrees] * 21))))
+
+    def test_initial_snapshot_ignores_legacy_position_assignment(self):
+        reader = ForceSerialReader(HandType.right)
+        reader.poslist = [1.0] * 21
+        assert reader.get_position_snapshot() == (0, 0, None, [0.0] * 21)
+        assert reader.position_frame_count == 0
+        assert reader.poslist == [1.0] * 21
+
+    @pytest.mark.parametrize("command,payload", [
+        (CommandCode.POSITION_QUERY, struct.pack("<21f", *([90.0] * 21))),
+        (CommandCode.COMPRESSED_POSITION_QUERY, struct.pack("<21H", *([9000] * 21))),
+        (CommandCode.A3_POSITION, struct.pack("<21f", *([90.0] * 21))),
+        (CommandCode.A6_POSITION, struct.pack("<21h", *([9000] * 21))),
+    ])
+    def test_valid_positions_update_atomic_copied_snapshot(self, monkeypatch, command, payload):
+        reader = ForceSerialReader(HandType.right)
+        monkeypatch.setattr(linkerforce_module.time, "monotonic", lambda: 12.5)
+        reader._on_data_received(array.array("B", FrameHandler.pack_data(command.value, payload)))
+        session, sequence, received_at, positions = reader.get_position_snapshot()
+        assert session == 0
+        assert sequence == 1
+        assert received_at == 12.5
+        assert positions == pytest.approx([math.pi / 2] * 21)
+        positions[0] = -1
+        reader.poslist = [2.0] * 21
+        assert reader.get_position_snapshot()[3] == pytest.approx([math.pi / 2] * 21)
+        monkeypatch.setattr(linkerforce_module.time, "monotonic", lambda: 13.0)
+        reader._on_data_received(self.position_frame(180.0))
+        assert reader.get_position_snapshot() == (0, 2, 13.0, reader.poslist)
+        assert reader.position_frame_count == 2
+
+    @pytest.mark.parametrize("command,payload", [
+        (CommandCode.VERSION_QUERY, struct.pack("<IB", 20105, 1)),
+        (CommandCode.PRODUCT_VERSION_QUERY, b"LinkerForce-O30"),
+        (CommandCode.FORCE_FEEDBACK, struct.pack(">5h", *range(5))),
+        (CommandCode.POSITION_QUERY, struct.pack("<20f", *([90.0] * 20))),
+        (CommandCode.POSITION_QUERY, struct.pack("<21f", *([float("nan")] * 21))),
+        (CommandCode.COMPRESSED_POSITION_QUERY, struct.pack("<20H", *([9000] * 20))),
+    ])
+    def test_non_position_and_invalid_frames_preserve_snapshot(self, monkeypatch, command, payload):
+        reader = ForceSerialReader(HandType.right)
+        reader._on_data_received(self.position_frame())
+        before = reader.get_position_snapshot()
+        monkeypatch.setattr(linkerforce_module.time, "monotonic", lambda: 99.0)
+        reader._on_data_received(array.array("B", FrameHandler.pack_data(command.value, payload)))
+        assert reader.get_position_snapshot() == before
+        assert reader.position_frame_count == 1
+
+    @pytest.mark.parametrize("reset", ["query", "open"])
+    def test_new_session_clears_snapshot_preserving_legacy_count(self, monkeypatch, reset):
+        reader = ForceSerialReader(HandType.right)
+        reader._on_data_received(self.position_frame())
+        old_session = reader.get_position_snapshot()[0]
+        self.reset_session(reader, monkeypatch, reset)
+        assert reader.get_position_snapshot() == (old_session + 1, 0, None, [0.0] * 21)
+        assert reader.position_frame_count == 1
+        reader._on_data_received(self.position_frame(180.0))
+        assert reader.get_position_snapshot()[:2] == (old_session + 1, 1)
+        assert reader.get_position_snapshot()[3] == pytest.approx([math.pi] * 21)
+        assert reader.position_frame_count == 2
+
+    @staticmethod
+    def reset_session(reader, monkeypatch, reset):
+        if reset == "open":
+            monkeypatch.setattr(reader._connection, "open", lambda *_args: True)
+            reader._connection.serial_port = object()
+            assert reader.openserial("/fake") is True
+        else:
+            class EmptySerialPort:
+                in_waiting = 0
+
+                def write(self, _data):
+                    pass
+
+                def reset_input_buffer(self):
+                    pass
+
+                def reset_output_buffer(self):
+                    pass
+
+            reader.serial_port = EmptySerialPort()
+            assert reader.query_version_sync(retry_count=1, response_wait=0) is False
+
+    def test_in_flight_prior_session_frame_cannot_repopulate_reset_snapshot(self, monkeypatch):
+        reader = ForceSerialReader(HandType.right)
+        handle_frame = reader._handler.handle_frame
+        frame_started = threading.Event()
+        finish_frame = threading.Event()
+
+        def delayed_handle(frame):
+            result = handle_frame(frame)
+            frame_started.set()
+            assert finish_frame.wait(timeout=1)
+            return result
+
+        monkeypatch.setattr(reader._handler, "handle_frame", delayed_handle)
+        thread = threading.Thread(target=reader._on_data_received, args=(self.position_frame(),))
+        thread.start()
+        try:
+            assert frame_started.wait(timeout=1)
+            self.reset_session(reader, monkeypatch, "open")
+        finally:
+            finish_frame.set()
+            thread.join(timeout=1)
+        assert not thread.is_alive()
+        assert reader.get_position_snapshot() == (1, 0, None, [0.0] * 21)

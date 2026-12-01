@@ -10,7 +10,7 @@ from threading import Thread, Event
 from enum import Enum
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Optional, Callable, Any, Set
+from typing import List, Dict, Optional, Callable, Any, Set, Tuple
 from .constants import HandType
 
 
@@ -802,6 +802,11 @@ class ForceSerialReader:
         self.isdebug = isdebug
         self.connflag = False
         self.position_frame_count = 0
+        self._position_snapshot_lock = threading.Lock()
+        self._position_session = 0
+        self._position_sequence = 0
+        self._position_received_at: Optional[float] = None
+        self._position_snapshot = [0.0] * POSITION_JOINT_COUNT
         self._version: Optional[str] = None
         self.product_version: Optional[str] = None
         self.handtype: Optional[HandType] = None
@@ -820,6 +825,23 @@ class ForceSerialReader:
         self.baudrates = self._scanner.baudrates
         self.checked_ports = self._scanner.checked_ports
         self.exclude_ports = self._scanner.exclude_ports
+
+    def get_position_snapshot(self) -> Tuple[int, int, Optional[float], List[float]]:
+        """Return session, frame sequence, monotonic time and copied positions."""
+        with self._position_snapshot_lock:
+            return (
+                self._position_session,
+                self._position_sequence,
+                self._position_received_at,
+                self._position_snapshot.copy(),
+            )
+
+    def _reset_position_snapshot(self) -> None:
+        with self._position_snapshot_lock:
+            self._position_session += 1
+            self._position_sequence = 0
+            self._position_received_at = None
+            self._position_snapshot = [0.0] * POSITION_JOINT_COUNT
 
     # 数据属性代理
     @property
@@ -953,6 +975,7 @@ class ForceSerialReader:
             return False
 
         retry_count = max(1, retry_count)
+        self._reset_position_snapshot()
         self.handtype = None
         self.version = None
         self.product_version = None
@@ -1080,6 +1103,7 @@ class ForceSerialReader:
 
     # 连接方法
     def openserial(self, port: str, baudrate: int = 2000000) -> bool:
+        self._reset_position_snapshot()
         result = self._connection.open(port, baudrate)
         if result:
             self.serial_port = self._connection.serial_port
@@ -1092,6 +1116,8 @@ class ForceSerialReader:
         self._connection.stop()
 
     def _on_data_received(self, frame: array.array) -> None:
+        with self._position_snapshot_lock:
+            position_session = self._position_session
         self.connflag = True
         result = self._handler.handle_frame(frame)
         
@@ -1106,7 +1132,13 @@ class ForceSerialReader:
             elif 'handtype' in result:
                 self.handtype = result['handtype']
             if 'poslist' in result:
-                self.position_frame_count += 1
+                with self._position_snapshot_lock:
+                    self.position_frame_count += 1
+                    # A callback already parsing during reset belongs to the old session.
+                    if position_session == self._position_session:
+                        self._position_sequence += 1
+                        self._position_received_at = time.monotonic()
+                        self._position_snapshot = result['poslist'].copy()
             if 'force_response' in result and self.serial_port:
                 self._write_serial(self.pack_A7_data(self.forcelist))
 

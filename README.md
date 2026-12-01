@@ -12,7 +12,7 @@ This repository contains the standalone ROS2 source workspace for LinkerHand tel
 - Robot model assets
 - Offline unit tests and integration test examples
 
-Current SDK version: `2.12.11`. See [VERSION.md](VERSION.md) for release notes.
+Current SDK version: `2.12.12`. See [VERSION.md](VERSION.md) for release notes.
 
 <p style="color: #b7791f;"><em>Warning: This release uses a source-workspace delivery path. After <code>colcon build --symlink-install</code>, configuration and robot model assets are still read from the package source tree, so keep the workspace layout shown below. Wheel-style installation or copying only the <code>install/</code> directory is not supported for this release.</em></p>
 
@@ -227,3 +227,11 @@ L30 target poses use 21 values: the existing 20 finger slots followed by indepen
 ```bash
 ros2 topic pub --once /hand_teleop_param std_msgs/msg/String "{data: '{\"wrist_pitch\":{\"left\":0.35125}}'}"
 ```
+
+## LinkerForce calibration stability
+
+Calibration now derives each side's monitored glove channels from the actual selected model, LFFG1/LFFG2 family and v1/v2 mapping. A channel participates whenever its effective weight is greater than zero, including dynamic low/high branches and trigger inputs; zero-weight unused channels do not block calibration. The existing `calibration_checklist.py` computes this list, without a separate model table.
+
+Each selected channel must satisfy variance < 0.03 rad² and end-to-start drift < 0.03 rad. Both connected gloves must remain stable during the same continuous 5-second interval; instability on either side resets the shared interval. Only fresh paired position frames count. A participating glove losing valid positions for over 0.5 seconds, reconnecting, or having its product/mapping configuration reapplied aborts the calibration rather than mixing samples. With one glove connected, only that side is checked.
+
+All 21 raw channels are still collected and saved. Legacy `CALIBRATION_FILTER_CONFIG.enabled`, `tracked_joints` and `pose_tracked_joints` do not narrow the runtime weight-derived list. The terminal shows each gesture, a progress bar, and a whole-second countdown. Debug logs show each side’s configuration and monitored or skipped channels. For the supplied L6 weights, monitored indices are `[1, 4, 6, 10, 14, 18]` (zero-based). Existing hardware parameters and other motion sources are unchanged.

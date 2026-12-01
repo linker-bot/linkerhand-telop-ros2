@@ -41,15 +41,26 @@ def _select_version_value(value, version_key):
 
 
 def resolve_linkerforce_finger_configs(configs, product_type, firmware_version):
-    """Reduce flat v1/v2 fields from one product-family config module."""
+    """Resolve base and dynamic v1/v2 fields from one product-family config."""
     _, version_key = resolve_linkerforce_product(product_type, firmware_version)
     resolved = copy.deepcopy(configs)
     for config in resolved.values():
-        for field_name in ("weights", "reverse_motion"):
-            if field_name in config:
-                config[field_name] = _select_version_value(
-                    config[field_name], version_key
-                )
+        dynamic = config.get("dynamic_weight") or {}
+        branches = [config]
+        for branch_name in ("low_weight_config", "high_weight_config"):
+            if dynamic.get(branch_name):
+                branches.append(dynamic[branch_name])
+        for branch in branches:
+            for field_name in ("weights", "reverse_motion"):
+                if field_name in branch:
+                    branch[field_name] = _select_version_value(
+                        branch[field_name], version_key
+                    )
+        if dynamic:
+            low_config = dynamic.setdefault("low_weight_config", {})
+            for field_name in ("joints", "weights"):
+                if field_name not in low_config:
+                    low_config[field_name] = copy.deepcopy(config[field_name])
     return resolved
 
 
@@ -102,9 +113,10 @@ def apply_linkerforce_product_config(
         hand.multi_state_mapper, "set_dynamic_weight_config", None
     )
     if callable(set_dynamic_weight_config):
-        for config_name, config in config_module.FINGER_CONFIGS.items():
+        for config_name, config in hand.multi_state_mapper.finger_configs.items():
             if config.get("dynamic_weight"):
                 set_dynamic_weight_config(config_name, config["dynamic_weight"])
+    hand._product_config_generation = getattr(hand, "_product_config_generation", 0) + 1
 
 
 class SimpleLinearMapper:

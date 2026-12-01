@@ -73,7 +73,7 @@ During calibration, follow the current `show_fist` setting:
 - `show_fist: true`: **Make fist** → **O-pose** → **Open hand**
 - `show_fist: false`: **O-pose** → **Open hand**
 
-Hold each gesture stable for about 5 seconds. The terminal progress bar advances to the next step after the current gesture is stable.
+Hold each gesture stable for about 5 seconds. The terminal shows a progress bar and a whole-second countdown. If the gesture becomes unstable, hold it steady to restart the countdown.
 
 ---
 
@@ -215,10 +215,12 @@ Only effective when `show_fist: false`, used to calculate fist value from O-pose
 
 ### Stability Detection
 
-- Auto-detects gesture stability (variance < 0.03)
-- Requires **5 seconds continuous stability** to complete
-- Resets on instability, no timeout limit
-- Progress bar shows real-time stability duration
+- Derives channels with positive weights from the actual model/family/version mapping, including dynamic branches and trigger inputs; no manual model table.
+- Checks every selected channel: variance < 0.03 rad² and end-to-start drift < 0.03 rad, without averaging away noisy channels.
+- Requires **5 seconds of shared continuous stability** across both connected gloves; one glove is checked alone when it is the only connected side.
+- Uses fresh paired position snapshots. Missing valid positions for over 0.5 seconds, a new serial session or mapping reapplication aborts the current run.
+- The progress bar shows the remaining seconds and prompts the user to hold still if a gesture becomes unstable. Debug logs list the monitored channels. The cache still stores all 21 channels.
+- Legacy manual filter lists do not override the weight-derived runtime checklist.
 
 ### Calibration Data Storage
 

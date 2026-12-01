@@ -1,3 +1,6 @@
+import math
+from numbers import Integral, Real
+
 DEFAULT_CALIBRATION_JOINT_COUNT = 21
 CALIBRATION_FILTER_FEATURE_ENABLED = False
 
@@ -86,17 +89,65 @@ def normalize_calibration_filter_config(config=None):
     }
 
 
-def get_calibration_joint_indices(source=None, pose=None):
-    if isinstance(source, dict):
-        config = source
-    else:
-        config = getattr(source, "calibration_filter_config", None)
+def build_calibration_checklist(finger_configs, mapping_order, dynamic_weight_configs):
+    """Derive glove input dependencies from resolved, actually executed mappings."""
+    sources = {}
 
-    normalized = normalize_calibration_filter_config(config)
+    def collect(config, origin):
+        joints, weights = config.get("joints"), config.get("weights")
+        if not isinstance(joints, (list, tuple)) or not isinstance(weights, (list, tuple)):
+            raise ValueError(f"{origin}: joints and resolved weights must be sequences")
+        if not joints or len(joints) != len(weights):
+            raise ValueError(f"{origin}: joints/weights length mismatch or empty mapping")
+        if any(isinstance(j, bool) or not isinstance(j, Integral) or not 0 <= j < 21 for j in joints):
+            raise ValueError(f"{origin}: glove joint indices must be integers from 0 to 20")
+        if any(isinstance(w, bool) or not isinstance(w, Real) or not math.isfinite(w) or w < 0 for w in weights):
+            raise ValueError(f"{origin}: weights must be finite nonnegative numbers")
+        if not math.isfinite(sum(weights)) or sum(weights) <= 0:
+            raise ValueError(f"{origin}: weights must have a positive finite sum")
+        for joint, weight in zip(joints, weights):
+            if weight > 0:
+                sources.setdefault(int(joint), set()).add(origin)
+
+    def mapping(name):
+        if name not in finger_configs:
+            raise ValueError(f"Calibration mapping/trigger {name!r} is missing")
+        return finger_configs[name]
+
+    for name in mapping_order:
+        base = mapping(name)
+        collect(base, f"{name}/base")
+        dynamic = dynamic_weight_configs.get(name)
+        if dynamic:
+            trigger = dynamic.get("trigger_finger")
+            collect(mapping(trigger), f"{trigger}/trigger")
+            for branch in ("low_weight_config", "high_weight_config"):
+                collect({**base, **dynamic.get(branch, {})}, f"{name}/{branch}")
+    if not sources:
+        raise ValueError("Calibration requires at least one effective glove channel")
+    tracked = tuple(sorted(sources))
+    return {
+        "tracked_joints": tracked,
+        "skipped_joints": tuple(j for j in range(21) if j not in sources),
+        "sources": {joint: tuple(sorted(origins)) for joint, origins in sorted(sources.items())},
+    }
+
+
+def get_hand_calibration_checklist(hand):
+    mapper = getattr(hand, "multi_state_mapper", None)
+    if mapper is None:
+        raise ValueError("Calibration requires an initialized hand mapping configuration")
+    return build_calibration_checklist(mapper.finger_configs, mapper.mapping_order,
+                                       getattr(mapper, "dynamic_weight_configs", {}))
+
+
+def get_calibration_joint_indices(source=None, pose=None):
+    if not isinstance(source, dict):
+        return get_hand_calibration_checklist(source)["tracked_joints"]
+    # Legacy dictionary callers retain normalization; runtime hands use weights above.
+    normalized = normalize_calibration_filter_config(source)
     pose_key = _POSE_ALIASES.get(str(pose), str(pose)) if pose is not None else None
-    if pose_key in normalized["pose_tracked_joints"]:
-        return normalized["pose_tracked_joints"][pose_key]
-    return normalized["tracked_joints"]
+    return normalized["pose_tracked_joints"].get(pose_key, normalized["tracked_joints"])
 
 
 def get_calibration_skipped_joint_indices(
