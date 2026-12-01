@@ -794,6 +794,23 @@ def test_weighted_calibration_saves_all_channels_but_ignores_unused_noise(monkey
         assert {round(frame[20], 1) for frame in samples} == {.2, 1.8}
 
 
+@pytest.mark.parametrize("degrees, expected_duration", [(4, 5), (6, 6)])
+def test_calibration_drift_uses_five_degree_threshold(monkeypatch, degrees, expected_duration):
+    runtime, clock = calibration_runtime(monkeypatch, sides=("left",))
+    reader = runtime.force_reader_left
+    snapshot = reader.get_position_snapshot
+
+    def with_drift():
+        session, sequence, timestamp, positions = snapshot()
+        if clock.now < 1 and sequence % 2:
+            positions[0] += math.radians(degrees)
+        return session, sequence, timestamp, positions
+
+    monkeypatch.setattr(reader, "get_position_snapshot", with_drift)
+    assert runtime._calibration_with_progress(stability_window=2)
+    assert expected_duration <= clock.now < expected_duration + 0.2
+
+
 @pytest.mark.parametrize('side', ['left', 'right'])
 def test_either_hand_noise_delays_shared_stability_timer(monkeypatch, side):
     runtime, clock = calibration_runtime(monkeypatch)

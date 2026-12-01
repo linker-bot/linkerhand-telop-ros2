@@ -1528,7 +1528,8 @@ class Retarget():
         samples = []
         stable_start = None
         started = time.monotonic()
-        variance_threshold = drift_threshold = stability_threshold
+        variance_threshold = stability_threshold
+        drift_threshold = math.radians(5.0)
         target_stable_duration = 5.0
 
         with tqdm(total=target_stable_duration, desc="标定：等待手套数据",

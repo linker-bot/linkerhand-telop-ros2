@@ -216,7 +216,7 @@ Only effective when `show_fist: false`, used to calculate fist value from O-pose
 ### Stability Detection
 
 - Derives channels with positive weights from the actual model/family/version mapping, including dynamic branches and trigger inputs; no manual model table.
-- Checks every selected channel: variance < 0.03 rad² and end-to-start drift < 0.03 rad, without averaging away noisy channels.
+- Checks every selected channel: variance < 0.03 rad² and end-to-start drift < 5° (about 0.0873 rad), without averaging away noisy channels.
 - Requires **5 seconds of shared continuous stability** across both connected gloves; one glove is checked alone when it is the only connected side.
 - Uses fresh paired position snapshots. Missing valid positions for over 0.5 seconds, a new serial session or mapping reapplication aborts the current run.
 - The progress bar shows the remaining seconds and prompts the user to hold still if a gesture becomes unstable. Debug logs list the monitored channels. The cache still stores all 21 channels.
