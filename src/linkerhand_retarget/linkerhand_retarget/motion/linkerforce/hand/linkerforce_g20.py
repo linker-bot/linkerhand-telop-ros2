@@ -22,6 +22,31 @@ def _resolve_version_config(configs: dict, version: str) -> dict:
     """
     return resolve_linkerforce_finger_configs(configs, None, version)
 
+def _initialize_g20_mapper(hand):
+    hand._calibrated_generation = None
+    poses = (
+        ("original", hand.calibrationoriginal, hand.robot_original),
+        ("opose", hand.calibrationopose, hand.robot_opose),
+        ("fist", hand.calibrationfistpose, hand.robot_fist),
+    )
+    for _, glove, robot in poses:
+        if not _finite_vector(glove, 21) or not _finite_vector(robot, 21):
+            return False
+    for name, glove, robot in poses:
+        hand.multi_state_mapper.add_state(name, glove, robot)
+    hand.multi_state_mapper.set_state_order(list(MULTI_SEGMENT_CONFIG_FROZEN))
+    hand._calibrated_generation = getattr(hand, "_product_config_generation", 0)
+    return True
+
+
+def _finite_vector(values, size):
+    try:
+        array = np.asarray(values, dtype=float)
+        return array.shape == (size,) and bool(np.isfinite(array).all())
+    except (TypeError, ValueError):
+        return False
+
+
 class RightHand:
     def __init__(self, handcore: HandCore, length=20, is_debug: bool = False):
         self.handcore = handcore
@@ -87,36 +112,7 @@ class RightHand:
         )
 
     def initialize_mapper(self) -> bool:
-        """
-        初始化映射器
-
-        将三种人手标定数据和三种机械手标定数据加载到映射器中
-        分别是original,opose,fist
-
-        人手是glove_前缀,机械手是robot_前缀
-        """
-
-        glove_original = self._to_list(self.calibrationoriginal)
-        glove_fist = self._to_list(self.calibrationfistpose)
-        glove_opose = self._to_list(self.calibrationopose)
-        
-        self.multi_state_mapper.add_state('original', glove_original, self.robot_original)
-        self.multi_state_mapper.add_state('opose', glove_opose, self.robot_opose)
-        self.multi_state_mapper.add_state('fist', glove_fist, self.robot_fist)
-
-        self.multi_state_mapper.set_state_order(list(MULTI_SEGMENT_CONFIG_FROZEN))
-
-        state_info = self.multi_state_mapper.get_state_info()
-
-    def _to_list(self, data):
-        """转换为列表"""
-        if hasattr(data, 'tolist'):
-            return data.tolist()
-        elif isinstance(data, np.ndarray):
-            # print(111)
-            return data.tolist()
-        else:
-            return list(data)
+        return _initialize_g20_mapper(self)
 
     # V2.8.0 本函数作废
     # def _linear_map_diff(self, current_diff, fist_diff, extend_ratio=1.2):
@@ -171,10 +167,15 @@ class RightHand:
         
         return smoothed
 
-    def joint_update(self, joint_arc):
+    def joint_update(self, joint_arc, *, require_full_mapping=False):
         """
         右手映射 - 基于标定数据和预期机械手动作的映射器完成
         """
+        if require_full_mapping and (
+            getattr(self, "_calibrated_generation", None) != getattr(self, "_product_config_generation", 0)
+            or not _finite_vector(joint_arc, 21)
+        ):
+            return False
         qpos = np.zeros(25)
         # ========== 使用映射器进行精确映射 ==========
         if self.calibrationoriginal is not None and self.calibrationfistpose is not None and self.calibrationopose is not None:
@@ -183,6 +184,8 @@ class RightHand:
         else:
             arc_value = None
         
+        if require_full_mapping and not _finite_vector(arc_value, 21):
+            return False
         if arc_value is not None:
             qpos[16] = self.g_jointpositions_arc[0] = arc_value[0] 
             qpos[17] = self.g_jointpositions_arc[1] = arc_value[1]
@@ -221,6 +224,7 @@ class RightHand:
         self.g_jointpositions = self.handcore.trans_to_motor_right(qpos)
         self._apply_motor_constraints()
         self.g_jointpositions = self._apply_smooth(self.g_jointpositions)
+        return arc_value is not None and _finite_vector(self.g_jointpositions, 20)
 
     def speed_update(self):
         for i in range(len(self.g_jointpositions)):
@@ -330,36 +334,7 @@ class LeftHand:
         )
 
     def initialize_mapper(self) -> bool:
-        """
-        初始化映射器
-
-        将三种人手标定数据和三种机械手标定数据加载到映射器中
-        分别是original,opose,fist
-
-        人手是glove_前缀,机械手是robot_前缀
-        """
-
-        glove_original = self._to_list(self.calibrationoriginal)
-        glove_fist = self._to_list(self.calibrationfistpose)
-        glove_opose = self._to_list(self.calibrationopose)
-        
-        self.multi_state_mapper.add_state('original', glove_original, self.robot_original)
-        self.multi_state_mapper.add_state('opose', glove_opose, self.robot_opose)
-        self.multi_state_mapper.add_state('fist', glove_fist, self.robot_fist)
-
-        self.multi_state_mapper.set_state_order(list(MULTI_SEGMENT_CONFIG_FROZEN))
-
-        state_info = self.multi_state_mapper.get_state_info()
-
-    def _to_list(self, data):
-        """转换为列表"""
-        if hasattr(data, 'tolist'):
-            return data.tolist()
-        elif isinstance(data, np.ndarray):
-            # print(111)
-            return data.tolist()
-        else:
-            return list(data)
+        return _initialize_g20_mapper(self)
 
     # V2.8.0 本函数作废
     # def _linear_map_diff(self, current_diff, fist_diff, extend_ratio=1.2):
@@ -414,10 +389,15 @@ class LeftHand:
         
         return smoothed
 
-    def joint_update(self, joint_arc):
+    def joint_update(self, joint_arc, *, require_full_mapping=False):
         """
         右手映射 - 基于标定数据和预期机械手动作的映射器完成
         """
+        if require_full_mapping and (
+            getattr(self, "_calibrated_generation", None) != getattr(self, "_product_config_generation", 0)
+            or not _finite_vector(joint_arc, 21)
+        ):
+            return False
         qpos = np.zeros(25)
         # ========== 使用映射器进行精确映射 ==========
         if self.calibrationoriginal is not None and self.calibrationfistpose is not None and self.calibrationopose is not None:
@@ -426,6 +406,8 @@ class LeftHand:
         else:
             arc_value = None
         
+        if require_full_mapping and not _finite_vector(arc_value, 21):
+            return False
         if arc_value is not None:
             qpos[16] = self.g_jointpositions_arc[0] = arc_value[0] 
             qpos[17] = self.g_jointpositions_arc[1] = arc_value[1]
@@ -464,6 +446,7 @@ class LeftHand:
 
         # print(qpos[4],arc_value[17],self.g_jointpositions[9])
         self._apply_motor_constraints()
+        return arc_value is not None and _finite_vector(self.g_jointpositions, 20)
 
     def speed_update(self):
         for i in range(len(self.g_jointpositions)):

@@ -80,6 +80,7 @@ from typing import Optional
 import numpy as np
 import enum
 import signal, sys
+from contextlib import ExitStack
 
 
 _script_dir = str(Path(__file__).parent)
@@ -105,6 +106,7 @@ from linkerhand_retarget.mujoco_display import (
     extract_mujoco_joint_positions,
 )
 from linkerhand_retarget.version import get_version
+from linkerhand_retarget.local_instance import CONTROL_TOPICS, claim_local_instance
 
 from ament_index_python.packages import get_package_share_directory
 from pathlib import Path
@@ -171,6 +173,8 @@ class HandRetargetNode(Node):
             namespace='',
             parameters=[
                 ('calibration', False),
+                ('leftpub', bool(self.baseconfig["system"].get("leftpub", True))),
+                ('rightpub', bool(self.baseconfig["system"].get("rightpub", True))),
                 ('ports', ['']),
                 ('baudrate', 0),
                 ('auto_scan', None, auto_scan_desc),
@@ -206,6 +210,10 @@ class HandRetargetNode(Node):
         self.datasource_type = DataSource[self.baseconfig["system"]["datasource_type"]]
         self.retargeting_type = RetargetingType[self.baseconfig["system"]["retargeting_type"]]
         self.motion_type = MotionSource[self.baseconfig["system"]["motion_type"]]
+        self.control_sides = tuple(
+            side for side in CONTROL_TOPICS
+            if self.motion_type != MotionSource.linkerforce or self.get_parameter(f"{side}pub").value
+        )
         self.robot_name_r = RobotName[self.baseconfig["system"]["robotname_r"]]
         self.robot_name_l = RobotName[self.baseconfig["system"]["robotname_l"]]
 
@@ -456,6 +464,7 @@ class HandRetargetNode(Node):
                 lefthandpubprint=self.lefthandprint,
                 righthandpubprint=self.righthandprint,
                 calibration = self.calibration,
+                control_sides=self.control_sides,
                 baseconfig = self.baseconfig,
                 cmd_ports=self.cmd_ports,
                 cmd_baudrate=self.cmd_baudrate,
@@ -541,35 +550,82 @@ class HandRetargetNode(Node):
             self._start_mujoco_display_if_enabled()
             return True
 
+def control_publish_topics(node):
+    topics = tuple(node.resolve_topic_name(CONTROL_TOPICS[side]) for side in node.control_sides)
+    if len(set(topics)) != len(topics):
+        raise RuntimeError("左右手控制话题不能重映射为同一个话题")
+    return topics
+
+
+def check_control_publishers(node, topics):
+    # Discovery can find existing participants, but is not a distributed lock.
+    deadline = time.monotonic() + 1.0
+    conflicts = []
+    while topics and time.monotonic() < deadline:
+        conflicts = []
+        for topic in topics:
+            endpoints = node.get_publishers_info_by_topic(topic)
+            for endpoint in endpoints:
+                name = f"{endpoint.node_namespace.rstrip('/')}/{endpoint.node_name}"
+                gid = ".".join(f"{byte:02x}" for byte in endpoint.endpoint_gid)
+                conflicts.append(f"{topic} 已有发布端 {name}，GID {gid}")
+            if endpoints:
+                conflicts.append(f"  ros2 topic info --no-daemon -v {topic}")
+        time.sleep(0.05)
+    if conflicts:
+        detail = "\n".join(conflicts)
+        raise RuntimeError(
+            f"控制话题冲突，请先停止已有发布端。\n{detail}\n"
+            "可在其他 ROS 主机或容器中核对发布端。"
+        )
+
+
+def terminate_for_replacement(_sig, _frame):
+    raise KeyboardInterrupt
+
+
 def main(args=None):
     rclpy.init(args=args)
-    node = None
-
     try:
         signal.signal(signal.SIGINT, signal_handler)
-        node = HandRetargetNode()
-        executor = MultiThreadedExecutor()
-        started = node.retargetrun()
-        if started:
-            # Keep the node alive
-            rclpy.spin(node, executor)
-    except KeyboardInterrupt:
-        if node is not None:
-            node.get_logger().info("收到终止信号")
-    finally:
-        if node is not None:
-            # 停止串口线程
-            if hasattr(node, 'retarget') and node.retarget and hasattr(node.retarget, 'stop_serial_threads'):
-                node.retarget.stop_serial_threads()
-            if hasattr(node, 'mujoco_displays'):
-                for display in node.mujoco_displays:
+        signal.signal(signal.SIGTERM, terminate_for_replacement)
+        with ExitStack() as ownership:
+            node = HandRetargetNode()
+            try:
+                topics = control_publish_topics(node)
+                if topics:
+                    ownership.enter_context(claim_local_instance(topics, domain=node.context.get_domain_id()))
+                    check_control_publishers(node, topics)
+                if node.retargetrun():
+                    executor = MultiThreadedExecutor()
                     try:
-                        display.close()
-                    except Exception as exc:
-                        node.get_logger().warn(f"关闭 MuJoCo display 失败: {exc}")
-            node.destroy_node()
+                        rclpy.spin(node, executor)
+                    finally:
+                        executor.shutdown()
+            finally:
+                close_retarget_node(node)
+    except (OSError, RuntimeError) as exc:
+        print(f"handretarget 启动失败：{exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        pass
+    finally:
         shutdown_rclpy_if_running()
 
 
+def close_retarget_node(node):
+    try:
+        retarget = getattr(node, "retarget", None)
+        if retarget and hasattr(retarget, "stop_serial_threads"):
+            retarget.stop_serial_threads()
+        for display in getattr(node, "mujoco_displays", ()):
+            try:
+                display.close()
+            except Exception as exc:
+                node.get_logger().warn(f"关闭 MuJoCo display 失败: {exc}")
+    finally:
+        node.destroy_node()
+
+
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

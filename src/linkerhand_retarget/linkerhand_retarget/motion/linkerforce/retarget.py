@@ -53,6 +53,9 @@ from linkerhand.calibration_checklist import (
 )
 
 
+from linkerhand_retarget.local_instance import CONTROL_TOPICS, control_topic_key
+
+CALIBRATION_MIN_POSE_DISTANCE = 3.0
 TMP_FILE_PATH = Path(__file__).parent / "tmp" / "jointangle_data.tmp"
 SAMPLE_FILE_PATH = Path(__file__).parent.parent.parent / "config" / "calibration_sample.yml"
 MOTOR_OUTPUT_LIMIT_LOG_FILE_PATH = Path(__file__).parent / "log" / "motor_output_limit.log"
@@ -93,7 +96,8 @@ class Retarget():
                 baseconfig: dict = None,
                 cmd_ports: list = None,
                 cmd_baudrate: int = None,
-                cmd_auto_scan: bool = None):
+                cmd_auto_scan: bool = None,
+                control_sides=("left", "right")):
         """
         初始化 LinkerForce Retarget 模块 (ROS1 版本)
         
@@ -220,16 +224,18 @@ class Retarget():
 
         self.node.get_logger().info(f"[机械手] 左手型号: {self.lefthandtype.name}, 右手型号: {self.righthandtype.name}")
 
+        self.control_sides = tuple(control_sides)
+
         # ROS2 发布器
         self.publisher_r = self.node.create_publisher(
             JointState,
-            '/cb_right_hand_control_cmd',
-            self.handcore.hand_numjoints_r)
+            CONTROL_TOPICS["right"],
+            self.handcore.hand_numjoints_r) if "right" in control_sides else None
             
         self.publisher_l = self.node.create_publisher(
             JointState,
-            '/cb_left_hand_control_cmd',
-            self.handcore.hand_numjoints_l)
+            CONTROL_TOPICS["left"],
+            self.handcore.hand_numjoints_l) if "left" in control_sides else None
 
         self.publisher_angle_r = self.node.create_publisher(
             JointState,
@@ -506,6 +512,11 @@ class Retarget():
         set_product_version = getattr(hand, "set_product_version", None)
         if callable(set_product_version):
             set_product_version(product_type, firmware_version)
+            side = str(getattr(reader, "handtype", "")).lower()
+            if side in ("left", "right") and self._g20_side(side):
+                reader.set_reconnect_callback(
+                    lambda: setattr(self, f"_g20_calibration_session_{side}", None)
+                )
             return
 
         # Keep compatibility with hand implementations from older deployments.
@@ -730,43 +741,46 @@ class Retarget():
             )
         else:
             # 使用配置文件的预设端口
-            self.force_reader_left = ForceSerialReader(
-                HandType.left,
-                excludelist=exclude_ports,
-                baudrates=baudrates,
-                isdebug=serial_debug,
-                logger=serial_logger,
-                log_position_packets=linkerforce_packet_log_debug,
-            )
-            left_found = self._init_hand(
-                self.force_reader_left, 
-                'Left', 
-                saved_left.get('port'), 
-                saved_left.get('baudrate'),
-                '左手',
-                auto_scan
-            )
-            
-            exclude_right = exclude_ports + ([self.leftport] if left_found else [])
-            self.force_reader_right = ForceSerialReader(
-                HandType.right,
-                excludelist=exclude_right,
-                baudrates=baudrates,
-                isdebug=serial_debug,
-                logger=serial_logger,
-                log_position_packets=linkerforce_packet_log_debug,
-            )
-            right_found = self._init_hand(
-                self.force_reader_right, 
-                'Right', 
-                saved_right.get('port') if saved_right.get('port') not in exclude_right else None,
-                saved_right.get('baudrate'),
-                '右手',
-                auto_scan
-            )
-        
+            left_found = right_found = False
+            enabled_sides = getattr(self, "control_sides", CONTROL_TOPICS)
+            if "left" in enabled_sides:
+                self.force_reader_left = ForceSerialReader(
+                    HandType.left,
+                    excludelist=exclude_ports,
+                    baudrates=baudrates,
+                    isdebug=serial_debug,
+                    logger=serial_logger,
+                    log_position_packets=linkerforce_packet_log_debug,
+                )
+                left_found = self._init_hand(
+                    self.force_reader_left,
+                    'Left',
+                    saved_left.get('port'),
+                    saved_left.get('baudrate'),
+                    '左手',
+                    auto_scan
+                )
+            if "right" in enabled_sides:
+                exclude_right = exclude_ports + ([self.leftport] if left_found else [])
+                self.force_reader_right = ForceSerialReader(
+                    HandType.right,
+                    excludelist=exclude_right,
+                    baudrates=baudrates,
+                    isdebug=serial_debug,
+                    logger=serial_logger,
+                    log_position_packets=linkerforce_packet_log_debug,
+                )
+                right_found = self._init_hand(
+                    self.force_reader_right,
+                    'Right',
+                    saved_right.get('port') if saved_right.get('port') not in exclude_right else None,
+                    saved_right.get('baudrate'),
+                    '右手',
+                    auto_scan
+                )
+
         # 保存检测到的串口配置
-        if left_found or right_found:
+        if (left_found or right_found) and self._calibration_file() == TMP_FILE_PATH:
             self._save_serial_to_config(left_found, right_found)
         
         time.sleep(1)
@@ -843,8 +857,9 @@ class Retarget():
                 self.node.get_logger().warn(f"端口 {port} 未能识别设备类型")
         
         # 根据检测到的手型初始化
+        enabled_sides = getattr(self, "control_sides", CONTROL_TOPICS)
         for port, (handtype, baudrate, version, product_version) in detected_ports.items():
-            if handtype == 'Left' and not left_found:
+            if handtype == 'Left' and not left_found and "left" in enabled_sides:
                 self.force_reader_left = ForceSerialReader(
                     HandType.left,
                     excludelist=exclude_ports,
@@ -866,7 +881,7 @@ class Retarget():
                     self._apply_reader_product_config(self.lefthand, self.force_reader_left)
                     self._log_glove_version("左手", self.force_reader_left)
                     
-            elif handtype == 'Right' and not right_found:
+            elif handtype == 'Right' and not right_found and "right" in enabled_sides:
                 self.force_reader_right = ForceSerialReader(
                     HandType.right,
                     excludelist=exclude_ports + ([self.leftport] if left_found else []),
@@ -890,10 +905,12 @@ class Retarget():
         
         # 初始化未找到的 reader（占位）
         if not left_found:
-            self.node.get_logger().error("未找到左手力反馈手套")
+            if "left" in enabled_sides:
+                self.node.get_logger().error("未找到左手力反馈手套")
             self.force_reader_left = None
         if not right_found:
-            self.node.get_logger().error("未找到右手力反馈手套")
+            if "right" in enabled_sides:
+                self.node.get_logger().error("未找到右手力反馈手套")
             self.force_reader_right = None
         
         return left_found, right_found
@@ -986,6 +1003,51 @@ class Retarget():
         except Exception as e:
             self.node.get_logger().error(f"保存串口配置失败: {e}")
           
+    def _g20_side(self, side):
+        model = self._resolve_robot_name_for_cache(side)
+        return getattr(model, "name", model) == "g20"
+
+    def _g20_product(self, side):
+        hand = getattr(self, f"{side}hand")
+        return [hand.product_family, hand.glove_version, hand.product_type]
+
+    def _update_hand_for_publish(self, side, positions):
+        hand = getattr(self, f"{side}hand")
+        if not self._g20_side(side):
+            hand.joint_update(positions)
+            return True
+
+        reader = getattr(self, f"force_reader_{side}")
+        session = getattr(self, f"_g20_calibration_session_{side}", None)
+        state = "完整映射未就绪，请重新标定"
+        ready = False
+        if session is not None and self._is_reader_connected(side):
+            current_session, _, received_at, latest = reader.get_position_snapshot()
+            if current_session != session:
+                state = "手套连接已变化，请重新标定"
+            elif received_at is None or time.monotonic() - received_at > 0.5:
+                state = "等待有效手套位置帧"
+            else:
+                try:
+                    ready = hand.joint_update(positions if self.force_glove_pose else latest, require_full_mapping=True)
+                except (TypeError, ValueError, IndexError, KeyError) as exc:
+                    state = f"完整映射失败：{exc}"
+                if ready:
+                    state = "完整映射就绪 · 20 路"
+        state_attr = f"_g20_publish_state_{side}"
+        if getattr(self, state_attr, None) != state:
+            setattr(self, state_attr, state)
+            log = self.node.get_logger()
+            source = getattr(self, f"_g20_calibration_source_{side}", "无可用标定")
+            publisher = getattr(self, f"publisher_{side[0]}")
+            topic = getattr(publisher, "topic_name", f"/cb_{side}_hand_control_cmd")
+            message = f"G20 {side} · {hand.product_family} · {source} · {state} · {topic}"
+            if ready:
+                log.info(message)
+            else:
+                log.warn(message)
+        return ready
+
     def process_callback(self):
         if not self.runing:
             return
@@ -1002,15 +1064,15 @@ class Retarget():
                 self.node.get_logger().warn("设备未连接: 左手套(未连接), 右手套(未连接)")
             return
         
-        if left_valid and not right_valid and not self.force_glove_pose:
+        if left_valid and self.publisher_r is not None and not right_valid and not self.force_glove_pose:
             if self.pubprintcount % warn_interval == 1:
                 self.node.get_logger().warn("设备未连接: 右手套(未连接)")
-        elif right_valid and not left_valid and not self.force_glove_pose:
+        elif right_valid and self.publisher_l is not None and not left_valid and not self.force_glove_pose:
             if self.pubprintcount % warn_interval == 1:
                 self.node.get_logger().warn("设备未连接: 左手套(未连接)")
         
 
-        if left_valid or self.force_glove_pose:
+        if self.publisher_l is not None and (left_valid or self.force_glove_pose):
             if self.force_glove_pose:
                 left_positions = self._get_forced_positions(self.force_glove_pose, 'left')
                 if left_positions is None:
@@ -1019,35 +1081,34 @@ class Retarget():
                         self.node.get_logger().warn(f"强制姿态 {self.force_glove_pose} 数据不存在，使用实际数据")
                     else:
                         self.node.get_logger().warn(f"强制姿态 {self.force_glove_pose} 数据不存在且无设备")
-                        return
             else:
                 left_positions = copy.deepcopy(self.force_reader_left.poslist)
             
-            self.lefthand.joint_update(left_positions)
-            self.lefthand.speed_update()
-            left_motor_positions = self._apply_motor_output_runtime_limits(
-                "left",
-                self.lefthand.g_jointpositions,
-            )
-            if self.lefthandpubprint and self.pubprintcount % 5 == 0:
-                print(f"左手位置: {left_motor_positions}")
-            msg_l = JointState()
-            msg_l.header.stamp = self.node.get_clock().now().to_msg()
-            msg_l.name = self._joint_names_for(self.lefthand)
-            msg_l.position = [float(num) for num in left_motor_positions]
-            self._trace_endpoint_motor_jump(
-                "left",
-                left_positions,
-                msg_l.position,
-            )
-            self.publisher_l.publish(msg_l)
+            if left_positions is not None and self._update_hand_for_publish("left", left_positions):
+                self.lefthand.speed_update()
+                left_motor_positions = self._apply_motor_output_runtime_limits(
+                    "left",
+                    self.lefthand.g_jointpositions,
+                )
+                if self.lefthandpubprint and self.pubprintcount % 5 == 0:
+                    print(f"左手位置: {left_motor_positions}")
+                msg_l = JointState()
+                msg_l.header.stamp = self.node.get_clock().now().to_msg()
+                msg_l.name = self._joint_names_for(self.lefthand)
+                msg_l.position = [float(num) for num in left_motor_positions]
+                self._trace_endpoint_motor_jump(
+                    "left",
+                    left_positions,
+                    msg_l.position,
+                )
+                self.publisher_l.publish(msg_l)
 
-            if self.isdebugpub:
-                msg_debug_l = Float32MultiArray()
-                msg_debug_l.data = [float(num) for num in self.lefthand.multi_state_mapper.debug_value]
-                self.publisher_hand_debugdata_l.publish(msg_debug_l)
-                
-        if right_valid or self.force_glove_pose:
+                if self.isdebugpub:
+                    msg_debug_l = Float32MultiArray()
+                    msg_debug_l.data = [float(num) for num in self.lefthand.multi_state_mapper.debug_value]
+                    self.publisher_hand_debugdata_l.publish(msg_debug_l)
+
+        if self.publisher_r is not None and (right_valid or self.force_glove_pose):
             if self.force_glove_pose:
                 right_positions = self._get_forced_positions(self.force_glove_pose, 'right')
                 if right_positions is None:
@@ -1065,35 +1126,35 @@ class Retarget():
                 left_valid=left_valid,
                 right_valid=right_valid,
             )
-            self.righthand.joint_update(right_positions)
-            self.righthand.speed_update()
-            right_motor_positions = self._apply_motor_output_runtime_limits(
-                "right",
-                self.righthand.g_jointpositions,
-            )
-            if self.righthandpubprint and self.pubprintcount % 5 == 0:
-                print(f"右手位置: {right_motor_positions}")
-            # print( self.debug_last_force04_r )
-            msg_r = JointState()
-            msg_r.header.stamp = self.node.get_clock().now().to_msg()
-            msg_r.name = self._joint_names_for(self.righthand)
-            msg_r.position = [float(num) for num in right_motor_positions]
-            # msg_r.velocity = [float(num) for num in self.righthand.g_jointvelocity]
-            self._trace_endpoint_motor_jump(
-                "right",
-                right_positions,
-                msg_r.position,
-            )
-            self._trace_o6_right_publish_frame_rate(o6_pinky_raw_jump_trace)
+            if self._update_hand_for_publish("right", right_positions):
+                self.righthand.speed_update()
+                right_motor_positions = self._apply_motor_output_runtime_limits(
+                    "right",
+                    self.righthand.g_jointpositions,
+                )
+                if self.righthandpubprint and self.pubprintcount % 5 == 0:
+                    print(f"右手位置: {right_motor_positions}")
+                # print( self.debug_last_force04_r )
+                msg_r = JointState()
+                msg_r.header.stamp = self.node.get_clock().now().to_msg()
+                msg_r.name = self._joint_names_for(self.righthand)
+                msg_r.position = [float(num) for num in right_motor_positions]
+                # msg_r.velocity = [float(num) for num in self.righthand.g_jointvelocity]
+                self._trace_endpoint_motor_jump(
+                    "right",
+                    right_positions,
+                    msg_r.position,
+                )
+                self._trace_o6_right_publish_frame_rate(o6_pinky_raw_jump_trace)
 
-            self.publisher_r.publish(msg_r)
+                self.publisher_r.publish(msg_r)
 
-            if self.isdebugpub:
-                msg_debug_r = Float32MultiArray()
-                msg_debug_r.data = [float(num) for num in self.righthand.multi_state_mapper.debug_value]
+                if self.isdebugpub:
+                    msg_debug_r = Float32MultiArray()
+                    msg_debug_r.data = [float(num) for num in self.righthand.multi_state_mapper.debug_value]
 
-                self.publisher_hand_debugdata_r.publish(msg_debug_r)
-        
+                    self.publisher_hand_debugdata_r.publish(msg_debug_r)
+
         self.pubprintcount += 1
 
     def _joint_names_for(self, hand):
@@ -1481,17 +1542,25 @@ class Retarget():
             and getattr(hand, "calibrationfistpose", None) is not None
         )
 
-    def _initialize_ready_mappers(self):
-        if self._has_complete_calibration(self.righthand):
-            self.righthand.initialize_mapper()
-        elif self._is_reader_connected("right"):
-            self.node.get_logger().warn("右手标定数据不完整，跳过右手映射器初始化")
+    def _initialize_ready_mappers(self, source="现场缓存"):
+        for side, label in (("right", "右"), ("left", "左")):
+            hand = getattr(self, f"{side}hand")
+            if self._g20_side(side):
+                reader = getattr(self, f"force_reader_{side}", None)
+                ready = (
+                    self._is_reader_connected(side)
+                    and hand.initialize_mapper()
+                    and math.dist(hand.calibrationoriginal, hand.calibrationfistpose) > CALIBRATION_MIN_POSE_DISTANCE
+                )
+                session = reader.get_position_snapshot()[0] if ready else None
+                setattr(self, f"_g20_calibration_session_{side}", session)
+                if ready:
+                    setattr(self, f"_g20_calibration_source_{side}", source)
+            elif self._has_complete_calibration(hand):
+                hand.initialize_mapper()
+            elif self._is_reader_connected(side):
+                self.node.get_logger().warn(f"{label}手标定数据不完整，跳过{label}手映射器初始化")
 
-        if self._has_complete_calibration(self.lefthand):
-            self.lefthand.initialize_mapper()
-        elif self._is_reader_connected("left"):
-            self.node.get_logger().warn("左手标定数据不完整，跳过左手映射器初始化")
-    
     def _calibration_with_progress(self, stability_window=30, stability_threshold=0.03, pose_name=None):
         """Collect full glove frames during one shared, continuously stable interval."""
         self.calibration_data_left = []
@@ -1802,7 +1871,7 @@ class Retarget():
         
         self.calibration_in_progress = False
         self._current_calibration_pose = None
-        self._initialize_ready_mappers()
+        self._initialize_ready_mappers(source="本次标定")
         return True
 
     def _apply_fixed_side_splay_calibration(self):
@@ -1856,12 +1925,23 @@ class Retarget():
                 f"[自动计算] {','.join(calculated)}握拳值已从 O型延伸 {ratio*100:.0f}% 生成"
             )
 
+    def _calibration_file(self):
+        topics = tuple(
+            getattr(getattr(self, f"publisher_{side[0]}", None), "topic_name", CONTROL_TOPICS[side])
+            for side in getattr(self, "control_sides", CONTROL_TOPICS)
+        )
+        if topics == tuple(CONTROL_TOPICS.values()):
+            return TMP_FILE_PATH
+        key = control_topic_key(topics)[:16]
+        return TMP_FILE_PATH.with_name(f"{TMP_FILE_PATH.stem}-{key}{TMP_FILE_PATH.suffix}")
+
     def _save_to_tmp(self):
         """
         保存标定数据到临时文件 (JSON格式，与ROS2一致)
         - jointangleoriginal: 五指张开 (对应电机255)
         - jointanglefist: 握拳 (对应电机0)
         """
+        cache_path = self._calibration_file()
         # v2.8.6 版本添加标定差异检测
         def calculate_vector_difference(vec1, vec2):
                 """计算两个向量之间的差异"""
@@ -1891,10 +1971,6 @@ class Retarget():
             self.lefthand.calibrationfistpose
         )   
         
-        # 设置阈值，根据实际情况调整
-        # 这个阈值表示两个向量之间的最小可接受差异
-        MIN_DIFFERENCE_THRESHOLD = 3.0
-        
         right_connected = self._is_reader_connected("right")
         left_connected = self._is_reader_connected("left")
 
@@ -1902,7 +1978,7 @@ class Retarget():
         right_valid = False
         if right_connected:
             # 检查original和fistpose的差异
-            if right_diff_original_fist > MIN_DIFFERENCE_THRESHOLD:
+            if right_diff_original_fist > CALIBRATION_MIN_POSE_DISTANCE:
                 right_valid = True
             else:
                 self.node.get_logger().error("右手张手和握拳标定数据差异过小，可能未正确标定")
@@ -1911,7 +1987,7 @@ class Retarget():
         left_valid = False
         if left_connected:
             # 检查original和fistpose的差异
-            if left_diff_original_fist > MIN_DIFFERENCE_THRESHOLD:
+            if left_diff_original_fist > CALIBRATION_MIN_POSE_DISTANCE:
                 left_valid = True
             else:
                 self.node.get_logger().error("左手张手和握拳标定数据差异过小，可能未正确标定")
@@ -1935,32 +2011,35 @@ class Retarget():
             "jointangleopose_l": self.lefthand.calibrationopose
         }
 
+        for side, valid in (("right", right_valid), ("left", left_valid)):
+            if valid and self._g20_side(side):
+                data[f"g20_product_{side}"] = self._g20_product(side)
+
         try:
-            TMP_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            if TMP_FILE_PATH.exists():
-                content = TMP_FILE_PATH.read_text()
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            if cache_path.exists():
+                content = cache_path.read_text()
                 historydata = json.loads(content)
-                # 根据有效性更新数据
-                if not right_valid:
-                    data["jointangleoriginal_r"] = historydata["jointangleoriginal_r"]
-                    data["jointanglefist_r"] = historydata["jointanglefist_r"]
-                    data["jointangleopose_r"] = historydata["jointangleopose_r"]
-                    # 同时更新 righthand 的标定属性
-                    self.righthand.calibrationoriginal = historydata["jointangleoriginal_r"]
-                    self.righthand.calibrationfistpose = historydata["jointanglefist_r"]
-                    self.righthand.calibrationopose = historydata["jointangleopose_r"]
-                    self.node.get_logger().warning("右手未能正确标定,采用上一次的标定内容。")
-                if not left_valid:
-                    data["jointangleoriginal_l"] = historydata["jointangleoriginal_l"]
-                    data["jointanglefist_l"] = historydata["jointanglefist_l"]
-                    data["jointangleopose_l"] = historydata["jointangleopose_l"]
-                    # 同时更新 lefthand 的标定属性
-                    self.lefthand.calibrationoriginal = historydata["jointangleoriginal_l"]
-                    self.lefthand.calibrationfistpose = historydata["jointanglefist_l"]
-                    self.lefthand.calibrationopose = historydata["jointangleopose_l"]
-                    self.node.get_logger().warning("左手未能正确标定,采用上一次的标定内容。")
+                for side, label, valid in (("right", "右", right_valid), ("left", "左", left_valid)):
+                    if valid:
+                        continue
+                    suffix = side[0]
+                    hand = getattr(self, f"{side}hand")
+                    if self._g20_side(side):
+                        product_key = f"g20_product_{side}"
+                        if historydata.get(f"robotname_{suffix}") != "g20" or not historydata.get(product_key):
+                            for pose in ("original", "fistpose", "opose"):
+                                data[f"jointangle{pose}_{suffix}"] = None
+                            continue
+                        data[product_key] = historydata[product_key]
+                    for pose in ("original", "fistpose", "opose"):
+                        key = f"jointangle{pose}_{suffix}"
+                        data[key] = historydata.get(key)
+                        if not self._g20_side(side):
+                            setattr(hand, f"calibration{pose}", data[key])
+                    self.node.get_logger().warning(f"{label}手未能正确标定，缓存保留上一次的标定内容。")
             json_str = json.dumps(data, indent=2)
-            TMP_FILE_PATH.write_text(json_str)
+            cache_path.write_text(json_str)
             return True
         except Exception as e:
             self.node.get_logger().error(f"保存失败: {e}")
@@ -1971,12 +2050,13 @@ class Retarget():
         从临时文件读取数据 (JSON格式)
         如果文件不存在，自动从样本数据(YAML)加载并保存
         """
+        cache_path = self._calibration_file()
         data = None
         from_sample = False
         
-        if TMP_FILE_PATH.exists():
+        if cache_path.exists():
             try:
-                content = TMP_FILE_PATH.read_text()
+                content = cache_path.read_text()
                 data = json.loads(content)
                 self.node.get_logger().info("加载用户标定数据")
             except Exception as e:
@@ -2030,6 +2110,12 @@ class Retarget():
             data["robotname_r"] = getattr(robot_name_r, "name", str(robot_name_r))
             data["robotname_l"] = getattr(robot_name_l, "name", str(robot_name_l))
 
+        for side in ("left", "right"):
+            if self._g20_side(side) and self._is_reader_connected(side):
+                if from_sample or data.get(f"g20_product_{side}") != self._g20_product(side):
+                    self.node.get_logger().warn(f"G20 {side} 没有匹配当前手套的现场标定，将重新标定")
+                    return False
+
         self.righthand.calibrationoriginal = data.get('jointangleoriginal_r')
         self.lefthand.calibrationoriginal = data.get('jointangleoriginal_l')
         
@@ -2048,8 +2134,8 @@ class Retarget():
                 self._calculate_fist_from_extension()
         
         if from_sample:
-            TMP_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with open(TMP_FILE_PATH, 'w') as f:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(cache_path, 'w') as f:
                 json.dump(data, f, indent=2)
             self.node.get_logger().info("样本标定数据已保存到用户标定文件")
         
@@ -2078,12 +2164,13 @@ class Retarget():
         Returns:
             位置数据列表，如果不存在返回 None
         """
-        if not TMP_FILE_PATH.exists():
+        cache_path = self._calibration_file()
+        if not cache_path.exists():
             return None
         
         if self.calibration_cache is None:
             try:
-                content = TMP_FILE_PATH.read_text()
+                content = cache_path.read_text()
                 self.calibration_cache = json.loads(content)
             except:
                 return None

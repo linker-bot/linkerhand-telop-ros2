@@ -234,3 +234,25 @@ ros2 topic pub --once /hand_teleop_param std_msgs/msg/String "{data: '{\"wrist_p
 每个参与通道都必须满足方差 < 0.03 rad²、窗口首尾漂移 < 5°（约 0.0873 rad）。双手连接时，双方必须在同一个连续 5 秒区间内稳定；任意一侧抖动都会重新累计共同稳定时间。只使用新的配对位置帧；已参与的手套超过 0.5 秒无有效位置、重连或重新应用产品/映射配置时，中止本轮标定，不混合保存不同会话的姿态。只连接单手时只检测该侧。
 
 仍完整采集、保存 21 通道原始数据。旧 `CALIBRATION_FILTER_CONFIG.enabled`、`tracked_joints`、`pose_tracked_joints` 不再缩小运行时按权重推导的清单。终端显示每步手势、进度条和整秒倒计时。各侧配置和参与及跳过的通道可在调试日志中查看。当前 L6 的检测索引为 `[1, 4, 6, 10, 14, 18]`（从 0 开始）。已有硬件参数及其他 motion 输入不变。
+
+
+## 控制话题冲突与无硬件验收
+
+启动前检查经 ROS 2 重映射后实际使用的控制话题。拥有冲突话题的本机同用户新版实例会先退出。其他已发现的发布端会阻止启动，报错会列出话题、节点名和 GID。跨主机部署请为每台机械手指定唯一控制源，DDS 发现不能保证同时启动时的互斥。
+
+多实例部署时，给每台手设置不同的控制话题。仅设置 namespace 不会改写默认的绝对话题名。下面是右手 LinkerForce 实例的示例，`ports` 应指定专用串口，并让机械手驱动订阅对应的新话题。
+
+```bash
+ros2 run linkerhand_retarget handretarget --ros-args \
+  -r __ns:=/rig_a \
+  -r /cb_right_hand_control_cmd:=/rig_a/right_control \
+  -p leftpub:=false -p ports:="['/dev/ttyUSB0']"
+```
+
+`ros2 launch linkerhand_retarget linkerhand_retarget.launch.py --show-args` 可查看 `namespace`、`left_control_topic` 和 `right_control_topic` 参数。单侧或重映射实例使用独立的标定缓存。G20 使用缺少当前手套产品标识的旧缓存时会重新标定。
+
+在安装了 Jazzy 和项目依赖的环境中，可用以下命令运行与 Gitea CI 相同的离线验收。它会在临时工作区内构建，并使用本机 ROS 发现测试，不访问现场串口和机械手。若默认测试域 87 已被占用，可用 `TELEOP_TEST_DOMAIN_ID` 选择空闲域。
+
+```bash
+bash tests/ci/verify_jazzy.sh /tmp/teleop-ci-reports
+```

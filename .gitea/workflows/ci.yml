@@ -1,0 +1,33 @@
+name: Teleop CI
+
+on:
+  push:
+    branches:
+      - main
+      - feat-teleop-reliability-ci
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  jazzy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Jazzy test image
+        run: docker build -f tests/ci/Dockerfile -t "teleop-ci:${{ gitea.run_id }}" .
+      - name: Run isolated software acceptance
+        run: |
+          mkdir -p reports
+          docker run --rm --network none \
+            --volume "$PWD:/repo:ro" \
+            --volume "$PWD/reports:/reports:rw" \
+            "teleop-ci:${{ gitea.run_id }}" \
+            bash /repo/tests/ci/verify_jazzy.sh /reports
+      - name: Upload verification reports
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: jazzy-verification
+          path: reports/
+          if-no-files-found: warn

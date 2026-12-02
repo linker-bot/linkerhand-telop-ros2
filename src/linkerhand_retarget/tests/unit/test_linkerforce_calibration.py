@@ -551,6 +551,11 @@ def test_process_stops_without_entering_spin_when_calibration_fails(monkeypatch)
     monkeypatch.setattr(handretarget_module.rclpy, "spin", lambda node, executor: events.__setitem__("spin_called", events["spin_called"] + 1))
     monkeypatch.setattr(handretarget_module.signal, "signal", lambda *_args, **_kwargs: None)
 
+    from contextlib import nullcontext
+    monkeypatch.setattr(handretarget_module, "claim_local_instance", lambda _: nullcontext())
+    monkeypatch.setattr(handretarget_module, "control_publish_topics", lambda _: ())
+    monkeypatch.setattr(handretarget_module, "check_control_publishers", lambda *_: None)
+
     handretarget_module.main()
 
     assert events["process_called"] == 1
@@ -604,6 +609,7 @@ def test_real_retargetrun_returns_false_and_skips_mujoco_when_process_fails(monk
         handretarget_module.HandRetargetNode
     )
     node.motion_type = MotionSource.linkerforce
+    node.control_sides = ("left", "right")
     node.robot_name_r = RobotName.o20
     node.robot_name_l = RobotName.o20
     node.handcore = object()
