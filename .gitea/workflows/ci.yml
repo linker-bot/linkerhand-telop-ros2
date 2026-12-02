@@ -15,19 +15,30 @@ jobs:
     container:
       image: ros:jazzy-ros-base
     steps:
-      - name: Install Jazzy test tools
+      - name: Prepare checkout tools
         shell: bash
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            ca-certificates git nodejs python3-colcon-common-extensions python3-venv \
-            ros-jazzy-geometry-msgs ros-jazzy-sensor-msgs
+          df -h /var/cache/apt/archives /tmp
+          if ! command -v node >/dev/null; then
+            apt-get update -o Acquire::Languages=none \
+              -o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false
+            apt-get install -y --no-install-recommends nodejs
+            apt-get clean
+            find /var/lib/apt/lists -type f -delete
+          fi
       - uses: actions/checkout@v4
       - name: Run isolated software acceptance
         shell: bash
         run: |
-          python3 -m venv --system-site-packages /opt/teleop-ci
-          /opt/teleop-ci/bin/python -m pip install pytest -r src/requirements.txt
+          python3 -m venv --without-pip --system-site-packages /opt/teleop-ci
+          if /opt/teleop-ci/bin/python -m pip --version >/dev/null 2>&1; then
+            /opt/teleop-ci/bin/python -m pip install --no-cache-dir pytest -r src/requirements.txt
+          else
+            pip_bootstrap=$(mktemp /tmp/teleop-pip.XXXXXX.pyz)
+            trap 'unlink "$pip_bootstrap"' EXIT
+            python3 -c 'import sys; from urllib.request import urlretrieve; urlretrieve("https://bootstrap.pypa.io/pip/pip.pyz", sys.argv[1])' "$pip_bootstrap"
+            /opt/teleop-ci/bin/python "$pip_bootstrap" install --no-cache-dir pytest -r src/requirements.txt
+          fi
           export CI_PYTHON=/opt/teleop-ci/bin/python
           export PATH="/opt/teleop-ci/bin:$PATH"
           bash tests/ci/verify_jazzy.sh "$PWD/reports"
