@@ -1,0 +1,46 @@
+name: Teleop GitHub CI
+
+on:
+  push:
+    branches:
+      - main
+      - feat-teleop-reliability-github-ci
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  jazzy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run isolated Jazzy software acceptance
+        shell: bash
+        run: |
+          mkdir -p reports
+          docker run --rm -i \
+            --volume "$GITHUB_WORKSPACE:/repo:ro" \
+            --volume "$GITHUB_WORKSPACE/reports:/reports:rw" \
+            ros:jazzy-ros-base bash -e -o pipefail <<'BASH'
+          if ! python3 -m venv --system-site-packages /opt/teleop-ci; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3-venv
+            python3 -m venv --system-site-packages /opt/teleop-ci
+          fi
+          export CI_PYTHON=/opt/teleop-ci/bin/python
+          export PATH="/opt/teleop-ci/bin:$PATH"
+          "$CI_PYTHON" -m pip install --no-cache-dir pytest -r /repo/src/requirements.txt
+          bash /repo/tests/ci/verify_jazzy.sh /reports
+          BASH
+      - name: Upload verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jazzy-verification
+          path: reports/
+          if-no-files-found: warn
