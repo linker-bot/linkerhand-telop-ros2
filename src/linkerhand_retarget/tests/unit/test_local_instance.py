@@ -6,10 +6,16 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 from linkerhand_retarget.local_instance import claim_local_instance
 
 
-def test_replacement_waits_for_previous_process_to_exit(monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy_python", [False, True])
+def test_replacement_waits_for_previous_process_to_exit(monkeypatch, tmp_path, legacy_python):
+    if legacy_python:
+        monkeypatch.delattr(os, "pidfd_open", raising=False)
+        monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
     monkeypatch.setenv("ROS_DOMAIN_ID", str(os.getpid()))
     package_root = Path(__file__).resolve().parents[2]
     stopped = tmp_path / "stopped"

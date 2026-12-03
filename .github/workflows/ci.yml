@@ -12,35 +12,45 @@ permissions:
   contents: read
 
 jobs:
-  jazzy:
+  ros:
+    name: ROS (${{ matrix.ros }})
+    strategy:
+      fail-fast: false
+      matrix:
+        ros: [jazzy, humble, foxy]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Run isolated Jazzy software acceptance
+      - name: Run isolated ROS software acceptance
         shell: bash
         run: |
           mkdir -p reports
           docker run --rm -i \
+            --env CI_ROS_DISTRO="${{ matrix.ros }}" \
             --volume "$GITHUB_WORKSPACE:/repo:ro" \
             --volume "$GITHUB_WORKSPACE/reports:/reports:rw" \
-            ros:jazzy-ros-base bash -e -o pipefail <<'BASH'
-          if ! python3 -m venv --system-site-packages /opt/teleop-ci; then
-            apt-get update
-            apt-get install -y --no-install-recommends python3-venv
-            python3 -m venv --system-site-packages /opt/teleop-ci
-          fi
+            "ros:${{ matrix.ros }}-ros-base" bash -e -o pipefail <<'BASH'
+          python3 -m venv --without-pip --system-site-packages /opt/teleop-ci
           export CI_PYTHON=/opt/teleop-ci/bin/python
           export PATH="/opt/teleop-ci/bin:$PATH"
+          if ! "$CI_PYTHON" -m pip --version >/dev/null 2>&1; then
+            pip_url=https://bootstrap.pypa.io/get-pip.py
+            if [[ "$CI_ROS_DISTRO" == foxy ]]; then
+              pip_url=https://bootstrap.pypa.io/pip/3.8/get-pip.py
+            fi
+            "$CI_PYTHON" -c 'import sys; from urllib.request import urlretrieve; urlretrieve(sys.argv[1], "/tmp/get-pip.py")' "$pip_url"
+            "$CI_PYTHON" /tmp/get-pip.py --no-cache-dir
+          fi
           "$CI_PYTHON" -m pip install --no-cache-dir pytest -r /repo/src/requirements.txt
-          bash /repo/tests/ci/verify_jazzy.sh /reports
+          bash /repo/tests/ci/verify_ros.sh "$CI_ROS_DISTRO" /reports
           BASH
       - name: Upload verification reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: jazzy-verification
+          name: ${{ matrix.ros }}-verification
           path: reports/
           if-no-files-found: warn

@@ -10,7 +10,7 @@ from rclpy.context import Context
 from sensor_msgs.msg import JointState
 
 from linkerhand_retarget.handretarget import check_control_publishers, control_publish_topics
-from linkerhand_retarget.local_instance import claim_local_instance
+from linkerhand_retarget.local_instance import claim_local_instance, ros_domain_id
 
 
 def test_startup_detects_different_node_on_same_resolved_control_topic(monkeypatch):
@@ -78,7 +78,7 @@ with claim_local_instance((sys.argv[1],)):
             time.sleep(0.02)
         assert candidate.count_publishers(topic) == 1
 
-        with claim_local_instance((topic,), domain=context.get_domain_id()):
+        with claim_local_instance((topic,), domain=ros_domain_id(context)):
             assert old.wait(timeout=1) == 0
             check_control_publishers(candidate, (topic,))
             candidate.create_publisher(JointState, topic, 10)

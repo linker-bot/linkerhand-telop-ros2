@@ -106,7 +106,7 @@ from linkerhand_retarget.mujoco_display import (
     extract_mujoco_joint_positions,
 )
 from linkerhand_retarget.version import get_version
-from linkerhand_retarget.local_instance import CONTROL_TOPICS, claim_local_instance
+from linkerhand_retarget.local_instance import CONTROL_TOPICS, claim_local_instance, ros_domain_id
 
 from ament_index_python.packages import get_package_share_directory
 from pathlib import Path
@@ -550,8 +550,22 @@ class HandRetargetNode(Node):
             self._start_mujoco_display_if_enabled()
             return True
 
+def _resolve_control_topic(node, topic):
+    resolve = getattr(node, "resolve_topic_name", None)
+    if resolve is not None:
+        return resolve(topic)
+
+    # Foxy exposes the remap operation through the extension only.
+    from rclpy.expand_topic_name import expand_topic_name
+    from rclpy.impl.implementation_singleton import rclpy_implementation
+
+    expanded = expand_topic_name(topic, node.get_name(), node.get_namespace())
+    with node.handle as capsule:
+        return rclpy_implementation.rclpy_remap_topic_name(capsule, expanded)
+
+
 def control_publish_topics(node):
-    topics = tuple(node.resolve_topic_name(CONTROL_TOPICS[side]) for side in node.control_sides)
+    topics = tuple(_resolve_control_topic(node, CONTROL_TOPICS[side]) for side in node.control_sides)
     if len(set(topics)) != len(topics):
         raise RuntimeError("左右手控制话题不能重映射为同一个话题")
     return topics
@@ -594,7 +608,7 @@ def main(args=None):
             try:
                 topics = control_publish_topics(node)
                 if topics:
-                    ownership.enter_context(claim_local_instance(topics, domain=node.context.get_domain_id()))
+                    ownership.enter_context(claim_local_instance(topics, domain=ros_domain_id(node.context)))
                     check_control_publishers(node, topics)
                 if node.retargetrun():
                     executor = MultiThreadedExecutor()
