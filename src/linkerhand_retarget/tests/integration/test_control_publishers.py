@@ -47,20 +47,25 @@ def test_local_takeover_leaves_one_live_publisher(monkeypatch):
     topic = "/teleop_conflict_fixture/takeover"
     old = subprocess.Popen(
         [sys.executable, "-u", "-c", """
+import signal
 import sys
 import time
 import rclpy
 from sensor_msgs.msg import JointState
+from linkerhand_retarget.handretarget import terminate_for_replacement
 from linkerhand_retarget.local_instance import claim_local_instance
 
 with claim_local_instance((sys.argv[1],)):
     rclpy.init()
+    signal.signal(signal.SIGTERM, terminate_for_replacement)
     node = rclpy.create_node("old_local_controller")
     node.create_publisher(JointState, sys.argv[1], 10)
     print("ready", flush=True)
     try:
         while rclpy.ok():
             time.sleep(0.02)
+    except KeyboardInterrupt:
+        pass
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
